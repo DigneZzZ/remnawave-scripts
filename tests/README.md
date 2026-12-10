@@ -33,11 +33,17 @@ Blocks: `managed-files`, `caddyfile-template`, `caddy-safety`, `caddyfile-migrat
 | `test-no-unguarded-writes.sh` | structural scan: every write to a managed config path must be gated |
 | `test-remnanode-version.sh` | old package-based and new bundled node versions, menu/status output with built-in or external Xray, and missing metadata |
 | `test-selfsteal-server-choice.sh` | the installer's Caddy/Nginx question: Enter/1/2, retry on bad input, and no prompt with `--caddy`/`--nginx`, `--force`, no TTY or an existing install |
+| `test-netbird.sh` | `netbird.sh`: install detection after removal (bash hash), in-place `update` that never removes NetBird, `init` not forcing a reinstall, errexit inside menu/init/ansible wrappers, UFW `Status: inactive`, menu exit on EOF without `TERM`, `--setup-key-file`, quiet-mode logging, `init <cmd>` rejection |
 
 The RemnaNode suite loads functions directly from `remnanode.sh`. It runs the real
 version parser in Node.js with fixture files and replaces only the Docker boundary;
 it does not start or modify containers. This suite needs Node.js on the test host
 and reports a skip when it is unavailable.
+
+The NetBird suite evals every function from `netbird.sh` and runs each case with a
+hermetic `PATH` (stubs for `netbird`, `apt-get`, `dpkg-query`, `curl`, `ufw`, ... plus
+basic coreutils only), so a real NetBird or package manager on the test host is
+never touched.
 
 `docker` and `curl` are stubbed through a `PATH` shim per sandbox, driven by
 `STUB_CADDY_RUNNING`, `STUB_VALIDATE_EXIT`, `STUB_RELOAD_EXIT`,

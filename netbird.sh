@@ -7,10 +7,10 @@
 # ║  Author:  DigneZzZ (https://github.com/DigneZzZ)                ║
 # ║  License: MIT                                                   ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=2.0.0
+# VERSION=2.0.1
 set -Eeuo pipefail
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.0.1"
 
 # Пропуск префиксного @ (консистентно с другими скриптами репозитория)
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -41,6 +41,8 @@ ENABLE_SSH=false        # SSH-доступ между пирами
 SKIP_FIREWALL=false     # не трогать файрвол
 PURGE_CONFIG=false      # удалить конфиги при uninstall
 SETUP_KEY="${NETBIRD_SETUP_KEY:-}"
+SETUP_KEY_FILE=""       # --setup-key-file PATH
+KEY_FROM_ARG=false      # ключ передан через --key
 MANAGEMENT_URL="${NETBIRD_MANAGEMENT_URL:-}"
 HOSTNAME_NAME=""
 WG_PORT=0               # 0 = использовать значение netbird по умолчанию (51820)
@@ -48,6 +50,11 @@ LOG_FILE=""
 
 OS=""
 PACKAGE_MGR=""
+
+# apt ждёт блокировку dpkg (unattended-upgrades на свежем cloud-init boot)
+readonly -a APT_OPTS=(-o DPkg::Lock::Timeout=600)
+PKG_LOCK_WAIT_TIMEOUT=600   # сек., ожидание dpkg-lock перед официальным установщиком
+ISOLATED_RC=0               # код возврата последнего run_isolated
 
 # ==================== Цвета / вывод ====================
 
@@ -82,9 +89,9 @@ print_banner() {
 }
 
 print_success() {
+    log_message "OK: $1"
     [[ "$QUIET_MODE" == "true" ]] && return
     echo -e "${GREEN}✓ $1${NC}"
-    log_message "OK: $1"
 }
 
 print_error() {
@@ -93,15 +100,15 @@ print_error() {
 }
 
 print_info() {
+    log_message "INFO: $1"
     [[ "$QUIET_MODE" == "true" ]] && return
     echo -e "${BLUE}ℹ $1${NC}"
-    log_message "INFO: $1"
 }
 
 print_warning() {
+    log_message "WARN: $1"
     [[ "$QUIET_MODE" == "true" ]] && return
     echo -e "${YELLOW}⚠ $1${NC}"
-    log_message "WARN: $1"
 }
 
 log_message() {
@@ -123,14 +130,39 @@ error_handler() {
 }
 trap 'error_handler $? $LINENO "$BASH_COMMAND"' ERR
 
+# Запуск команды в подоболочке так, чтобы её exit не завершал вызывающий
+# режим (menu/init/ansible), но set -e и ERR-trap внутри продолжали работать.
+# `if ( cmd )` / `( cmd ) || rc=$?` отключают set -e внутри cmd, поэтому
+# ошибки молча игнорировались. Вызывать только как отдельную команду
+# (не в if/&&/||), результат — в ISOLATED_RC.
+run_isolated() {
+    ISOLATED_RC=0
+    trap - ERR
+    set +e
+    (
+        set -e
+        trap 'error_handler $? $LINENO "$BASH_COMMAND"' ERR
+        "$@"
+    )
+    ISOLATED_RC=$?
+    set -e
+    trap 'error_handler $? $LINENO "$BASH_COMMAND"' ERR
+    return 0
+}
+
 # ==================== Интерактивные помощники ====================
 
-# read с защитой от EOF: неинтерактивные окружения не роняют скрипт,
-# но пайп-ввод (menu < file) по-прежнему читается
+# read с защитой от EOF: переменная получает значение по умолчанию,
+# код возврата 1 сообщает об окончании ввода (menu </dev/null не зацикливается)
 prompt_read() {
-    local __var=$1 __prompt=$2 __default=$3 __ans=""
-    read -r -p "$__prompt" __ans || __ans=""
+    local __var=$1 __prompt=$2 __default=$3 __ans="" __rc=0
+    read -r -p "$__prompt" __ans || __rc=$?
     printf -v "$__var" '%s' "${__ans:-$__default}"
+    # Последняя строка без перевода строки — валидный ввод
+    if [[ $__rc -ne 0 && -n "$__ans" ]]; then
+        __rc=0
+    fi
+    return "$__rc"
 }
 
 # Подтверждение (по умолчанию — Нет). Неинтерактивно -> Нет.
@@ -227,18 +259,50 @@ check_dependencies() {
     fi
 }
 
+has_ca_bundle() {
+    [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]]
+}
+
+# Ставим только недостающее: на EL9 minimal `dnf install curl` конфликтует
+# с curl-minimal, а apt-get update на каждом запуске не нужен
+missing_dependency_packages() {
+    command -v curl &>/dev/null || echo curl
+    has_ca_bundle || echo ca-certificates
+    # gpg нужен официальному установщику только для apt-репозитория
+    if [[ "$PACKAGE_MGR" == "apt" ]]; then
+        command -v gpg &>/dev/null || echo gnupg
+    fi
+    return 0
+}
+
 install_dependencies() {
-    print_info "Установка зависимостей..."
+    local -a pkgs=()
+    local pkg
+    while IFS= read -r pkg; do
+        if [[ -n "$pkg" ]]; then pkgs+=("$pkg"); fi
+    done < <(missing_dependency_packages)
+
+    if [[ ${#pkgs[@]} -eq 0 ]]; then
+        print_info "Зависимости уже установлены"
+        return 0
+    fi
+
+    print_info "Установка зависимостей: ${pkgs[*]}..."
     case "$PACKAGE_MGR" in
         apt)
-            apt-get update -qq
-            apt-get install -y -qq ca-certificates curl gnupg >/dev/null
+            wait_for_package_lock
+            apt-get "${APT_OPTS[@]}" update -qq || \
+                print_warning "apt-get update завершился с ошибкой, продолжаю с текущими индексами"
+            if ! DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y -qq "${pkgs[@]}" >/dev/null; then
+                print_error "Не удалось установить зависимости: ${pkgs[*]}"
+                exit 4
+            fi
             ;;
-        dnf)
-            dnf install -y -q ca-certificates curl gnupg >/dev/null
-            ;;
-        yum)
-            yum install -y -q ca-certificates curl gnupg >/dev/null
+        dnf|yum)
+            if ! "$PACKAGE_MGR" install -y -q "${pkgs[@]}" >/dev/null; then
+                print_error "Не удалось установить зависимости: ${pkgs[*]}"
+                exit 4
+            fi
             ;;
         *)
             print_warning "Неизвестная ОС, попытка продолжить без установки зависимостей..."
@@ -246,6 +310,44 @@ install_dependencies() {
             ;;
     esac
     print_success "Зависимости установлены"
+}
+
+# Занята ли блокировка dpkg/apt (unattended-upgrades, cloud-init apt)
+package_lock_busy() {
+    local lock
+    if command -v fuser &>/dev/null; then
+        for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock; do
+            if [[ -e "$lock" ]] && fuser "$lock" &>/dev/null; then
+                return 0
+            fi
+        done
+        return 1
+    fi
+    if command -v pgrep &>/dev/null; then
+        pgrep -x 'apt|apt-get|dpkg|unattended-upgr' &>/dev/null
+        return
+    fi
+    return 1
+}
+
+# Официальный установщик вызывает apt-get без ожидания блокировки —
+# ждём её освобождения сами (с ограничением по времени)
+wait_for_package_lock() {
+    [[ "$PACKAGE_MGR" == "apt" ]] || return 0
+    local waited=0 step=5 notified=false
+    while package_lock_busy; do
+        if ((waited >= PKG_LOCK_WAIT_TIMEOUT)); then
+            print_warning "Блокировка dpkg не освободилась за ${PKG_LOCK_WAIT_TIMEOUT}с, продолжаю"
+            return 0
+        fi
+        if [[ "$notified" == "false" ]]; then
+            print_info "Ожидание освобождения блокировки dpkg (apt/unattended-upgrades)..."
+            notified=true
+        fi
+        sleep "$step"
+        waited=$((waited + step))
+    done
+    return 0
 }
 
 # TUN-устройство нужен для WireGuard. Пробуем восстановить автоматически.
@@ -292,7 +394,27 @@ check_tun_device() {
 # ==================== Состояние NetBird ====================
 
 is_netbird_installed() {
+    # bash кэширует путь к netbird после первого вызова (netbird down / service stop),
+    # и без сброса command -v «находит» уже удалённый бинарник
+    hash -r 2>/dev/null || true
     command -v netbird &>/dev/null
+}
+
+# Установлен ли netbird пакетом (apt/dnf/yum), а не бинарником официального установщика
+is_netbird_package_installed() {
+    case "$PACKAGE_MGR" in
+        apt)
+            local status=""
+            status=$(dpkg-query -W -f='${Status}' netbird 2>/dev/null) || return 1
+            [[ "$status" == *"install ok installed"* ]]
+            ;;
+        dnf|yum)
+            rpm -q netbird &>/dev/null
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 get_installed_version() {
@@ -359,8 +481,9 @@ open_ufw_port() {
 
 open_firewalld_port() {
     local port=$1
-    if firewall-cmd --permanent --add-port="$port/udp" >/dev/null 2>&1 && \
-       firewall-cmd --reload >/dev/null 2>&1; then
+    # Без --reload: он сбрасывает runtime-only правила (например, свой SSH-порт)
+    if firewall-cmd --add-port="$port/udp" >/dev/null 2>&1 && \
+       firewall-cmd --permanent --add-port="$port/udp" >/dev/null 2>&1; then
         print_success "Порт $port/udp открыт в firewalld"
     else
         print_error "Не удалось открыть порт $port/udp в firewalld"
@@ -376,7 +499,7 @@ ensure_firewall_port() {
 
     local already_open=false
     if [[ "$fw" == "ufw" ]]; then
-        ufw status 2>/dev/null | grep -q "$port/udp" && already_open=true
+        LC_ALL=C ufw status 2>/dev/null | grep -q "$port/udp" && already_open=true
     else
         firewall-cmd --list-ports 2>/dev/null | grep -q "$port/udp" && already_open=true
     fi
@@ -398,7 +521,7 @@ ensure_firewall_port() {
     fi
 
     local answer=""
-    prompt_read answer "Открыть порт $port/udp в $fw? (Y/n): " "y"
+    prompt_read answer "Открыть порт $port/udp в $fw? (Y/n): " "y" || true
     if [[ ! "$answer" =~ ^[Nn]$ ]]; then
         if [[ "$fw" == "ufw" ]]; then
             open_ufw_port "$port"
@@ -417,7 +540,10 @@ check_firewall() {
     port=$(effective_firewall_port)
 
     if command -v ufw &>/dev/null; then
-        if ufw status 2>/dev/null | head -n1 | grep -q "active"; then
+        local ufw_out=""
+        ufw_out=$(LC_ALL=C ufw status 2>/dev/null) || true
+        # "Status: inactive" тоже содержит "active" — сравниваем начало строки
+        if grep -q '^Status: active' <<<"$ufw_out"; then
             print_info "UFW активен, проверяю порт $port/udp..."
             ensure_firewall_port "ufw" "$port"
         else
@@ -433,9 +559,71 @@ check_firewall() {
 
 # ==================== Установка / удаление ====================
 
-# Запуск официального установщика
-run_official_installer() {
-    curl -fsSL --connect-timeout 15 "$NETBIRD_INSTALL_URL" | sh
+# Повторы curl: --retry-all-errors добавляем, только если curl его знает (>= 7.71)
+curl_retry_args() {
+    local help_text=""
+    CURL_RETRY_ARGS=(--retry 5 --retry-delay 3)
+    help_text=$(curl --help all 2>/dev/null) || true
+    if [[ "$help_text" == *"--retry-all-errors"* ]]; then
+        CURL_RETRY_ARGS+=(--retry-all-errors)
+    fi
+}
+
+# Скачивает официальный установщик во временный файл и печатает его путь.
+# Ошибка загрузки -> код 1, система не изменяется.
+download_official_installer() {
+    local tmp=""
+    local -a CURL_RETRY_ARGS=()
+    curl_retry_args
+    tmp=$(mktemp "${TMPDIR:-/tmp}/netbird-install.XXXXXX") || return 1
+    if ! curl -fsSL --connect-timeout 15 "${CURL_RETRY_ARGS[@]}" -o "$tmp" "$NETBIRD_INSTALL_URL" \
+        || [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        return 1
+    fi
+    echo "$tmp"
+}
+
+# Запуск скачанного установщика (файл удаляется после запуска)
+run_installer_file() {
+    local file=$1 rc=0
+    shift
+    wait_for_package_lock
+    sh "$file" "$@" || rc=$?
+    rm -f "$file"
+    return "$rc"
+}
+
+# Обновление пакета на месте (apt/dnf/yum) — без удаления, конфиги не трогаются
+upgrade_netbird_package() {
+    wait_for_package_lock
+    case "$PACKAGE_MGR" in
+        apt)
+            apt-get "${APT_OPTS[@]}" update -qq || \
+                print_warning "apt-get update завершился с ошибкой, продолжаю с текущими индексами"
+            # --only-upgrade пропускает netbird-ui, если он не установлен
+            DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y -qq \
+                --only-upgrade netbird netbird-ui >/dev/null || return 1
+            ;;
+        dnf|yum)
+            local -a pkgs=(netbird)
+            rpm -q netbird-ui &>/dev/null && pkgs+=(netbird-ui)
+            if [[ "$PACKAGE_MGR" == "dnf" ]]; then
+                dnf upgrade -y -q --refresh "${pkgs[@]}" >/dev/null || return 1
+            else
+                yum update -y -q "${pkgs[@]}" >/dev/null || return 1
+            fi
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    # Перезапуск daemon на новом бинарнике (best effort)
+    netbird service restart >/dev/null 2>&1 || {
+        netbird service stop >/dev/null 2>&1 || true
+        netbird service start >/dev/null 2>&1 || true
+    }
+    return 0
 }
 
 # Удаление пакета (только бинарник, конфиги не трогаем)
@@ -443,12 +631,13 @@ remove_netbird_package() {
     case "$PACKAGE_MGR" in
         apt)
             # netbird-ui существует только на десктопах — удаляем при наличии
+            # без autoremove: он сносит чужие «осиротевшие» пакеты
             if dpkg -s netbird-ui &>/dev/null; then
-                apt-get remove -y netbird netbird-ui >/dev/null 2>&1 || apt-get remove -y netbird >/dev/null 2>&1
+                apt-get "${APT_OPTS[@]}" remove -y netbird netbird-ui >/dev/null 2>&1 || \
+                    apt-get "${APT_OPTS[@]}" remove -y netbird >/dev/null 2>&1 || true
             else
-                apt-get remove -y netbird >/dev/null 2>&1
+                apt-get "${APT_OPTS[@]}" remove -y netbird >/dev/null 2>&1 || true
             fi
-            apt-get autoremove -y >/dev/null 2>&1 || true
             ;;
         dnf)
             dnf remove -y netbird >/dev/null 2>&1 || true
@@ -481,24 +670,35 @@ install_netbird() {
                 reinstall="y"
             fi
         else
-            prompt_read reinstall "Переустановить? (y/N): " "n"
+            prompt_read reinstall "Переустановить? (y/N): " "n" || true
         fi
         if [[ ! "$reinstall" =~ ^[Yy]$ ]]; then
             print_info "Пропускаю установку, используется существующий NetBird"
             return 0
         fi
+    fi
+
+    # Сначала скачиваем установщик: при сетевой ошибке текущий NetBird остаётся на месте
+    local installer=""
+    if ! installer=$(download_official_installer); then
+        print_error "Не удалось скачать установщик NetBird ($NETBIRD_INSTALL_URL)"
+        exit 4
+    fi
+
+    if is_netbird_installed; then
         # Официальный установщик отказывается работать при установленном netbird
         print_info "Удаляю текущий пакет перед переустановкой (конфиги сохраняются)..."
         netbird down >/dev/null 2>&1 || true
         netbird service stop >/dev/null 2>&1 || true
         remove_netbird_package || {
+            rm -f "$installer"
             print_error "Не удалось удалить текущий пакет"
             exit 4
         }
     fi
 
     print_info "Установка NetBird..."
-    if ! run_official_installer; then
+    if ! run_installer_file "$installer"; then
         print_error "Ошибка при установке NetBird"
         exit 4
     fi
@@ -644,6 +844,7 @@ require_setup_key() {
         echo ""
         echo "Используйте: $0 $COMMAND --key YOUR-SETUP-KEY"
         echo "Или: NETBIRD_SETUP_KEY=KEY $0 $COMMAND"
+        echo "Или: $0 $COMMAND --setup-key-file /root/netbird.key"
         exit 2
     fi
 }
@@ -687,19 +888,21 @@ cmd_update() {
 
     print_info "Обновление NetBird..."
 
-    # Официальный установщик отказывается работать при запущенном netbird
-    netbird down >/dev/null 2>&1 || true
-    netbird service stop >/dev/null 2>&1 || true
-
-    if ! run_official_installer; then
-        # Установщик мог отклонить обновление ("already installed") —
-        # переустанавливаем пакет напрямую, конфиги в /etc/netbird сохраняются
-        print_warning "Установщик отклонил обновление — переустановка пакета (конфиги сохраняются)..."
-        remove_netbird_package || {
-            print_error "Не удалось удалить текущий пакет"
+    # Пакет никогда не удаляется: при любой ошибке остаётся текущая версия
+    if is_netbird_package_installed; then
+        # apt/dnf/yum: обновление на месте
+        if ! upgrade_netbird_package; then
+            print_error "Не удалось обновить пакет netbird (установлена прежняя версия)"
             exit 4
-        }
-        if ! run_official_installer; then
+        fi
+    else
+        # Бинарная установка: официальный установщик в режиме --update
+        local installer=""
+        if ! installer=$(download_official_installer); then
+            print_error "Не удалось скачать установщик NetBird ($NETBIRD_INSTALL_URL), NetBird не изменён"
+            exit 4
+        fi
+        if ! run_installer_file "$installer" --update; then
             print_error "Ошибка при обновлении NetBird"
             exit 4
         fi
@@ -745,7 +948,10 @@ cmd_disconnect() {
         exit 1
     fi
     print_info "Отключение от NetBird..."
-    netbird down
+    if ! netbird down; then
+        print_error "Не удалось отключиться (netbird down)"
+        exit 1
+    fi
     print_success "Отключено"
 }
 
@@ -781,7 +987,8 @@ show_help() {
     echo "Использование: $0 [режим] [команда] [опции]"
     echo ""
     echo "Режимы запуска:"
-    echo "  init --key KEY         Автоустановка для cloud-init/provisioning (тихий режим)"
+    echo "  init --key KEY         Автоустановка для cloud-init/provisioning (тихий режим;"
+    echo "                         установленный NetBird не переустанавливается, только с --force)"
     echo "  menu                   Интерактивное меню"
     echo "  ansible <command>      Режим для Ansible (без цветов, минимум вывода)"
     echo "  (по умолчанию)         CLI режим с командами"
@@ -797,20 +1004,21 @@ show_help() {
     echo ""
     echo "Опции:"
     echo "  --key, -k KEY          Setup key (или env NETBIRD_SETUP_KEY)"
+    echo "  --setup-key-file PATH  Прочитать setup key из файла (не виден в ps)"
     echo "  --management-url URL   Self-hosted Management URL (или env NETBIRD_MANAGEMENT_URL)"
     echo "  --hostname NAME        Имя пира в сети NetBird"
     echo "  --port, -p PORT        WireGuard порт (по умолчанию $NETBIRD_WG_PORT_DEFAULT)"
     echo "  --ssh                  Включить SSH доступ между серверами"
     echo "  --no-firewall          Не настраивать файрвол (UFW/firewalld)"
     echo "  --purge                При uninstall удалить конфиги (/etc/netbird и др.)"
-    echo "  --force, -f            Автоматически принимать все запросы"
+    echo "  --force, -f            Автоматически принимать все запросы (в т.ч. переустановку)"
     echo "  --quiet, -q            Тихий режим (минимум вывода)"
     echo "  --log FILE             Записывать лог в файл"
     echo "  --version, -v          Показать версию скрипта"
     echo "  --help, -h             Показать эту справку"
     echo ""
     echo "Переменные окружения:"
-    echo "  NETBIRD_SETUP_KEY          Setup key (альтернатива --key)"
+    echo "  NETBIRD_SETUP_KEY          Setup key (альтернатива --key, не виден в ps)"
     echo "  NETBIRD_MANAGEMENT_URL     Management URL для self-hosted"
     echo ""
     echo "Коды возврата: 0 — успех; 1 — общая ошибка; 2 — неверные аргументы;"
@@ -826,8 +1034,9 @@ show_help() {
     echo "  $0 menu                                      # Интерактивное меню"
     echo "  $0 uninstall --purge                         # Удаление с конфигами"
     echo ""
-    echo "Cloud-init / user-data:"
-    echo "  bash <(curl -Ls https://github.com/DigneZzZ/remnawave-scripts/raw/main/netbird.sh) init --key YOUR-KEY --ssh"
+    echo "Cloud-init / user-data (runcmd выполняется через /bin/sh — нужен список с bash):"
+    echo "  runcmd:"
+    echo "    - [bash, -c, \"bash <(curl -fsSL https://github.com/DigneZzZ/remnawave-scripts/raw/main/netbird.sh) init --key YOUR-KEY --ssh\"]"
     echo ""
 }
 
@@ -851,14 +1060,31 @@ validate_port() {
     WG_PORT=$port
 }
 
+# Чтение setup key из файла: первая непустая строка, пробелы отбрасываются
+load_setup_key_file() {
+    local file=$1 key=""
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
+        usage_error "Файл с setup key не найден или недоступен: $file"
+    fi
+    key=$(grep -m1 -v '^[[:space:]]*$' "$file" 2>/dev/null | tr -d '[:space:]') || key=""
+    if [[ -z "$key" ]]; then
+        usage_error "Файл с setup key пуст: $file"
+    fi
+    if [[ -n "$(find "$file" -maxdepth 0 -perm -004 2>/dev/null)" ]]; then
+        print_warning "Файл $file доступен на чтение всем пользователям — выполните: chmod 600 $file"
+    fi
+    SETUP_KEY="$key"
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             # Режимы запуска
             init)
+                # FORCE_MODE не включаем: повторный init не должен удалять и
+                # переустанавливать работающий NetBird (явно — через --force)
                 RUN_MODE="init"
                 QUIET_MODE=true
-                FORCE_MODE=true
                 shift
                 ;;
             menu)
@@ -882,6 +1108,12 @@ parse_args() {
             --key|-k)
                 [[ $# -lt 2 || -z "$2" ]] && usage_error "--key требует значение"
                 SETUP_KEY="$2"
+                KEY_FROM_ARG=true
+                shift 2
+                ;;
+            --setup-key-file)
+                [[ $# -lt 2 || -z "$2" ]] && usage_error "--setup-key-file требует путь к файлу"
+                SETUP_KEY_FILE="$2"
                 shift 2
                 ;;
             --management-url|-m)
@@ -938,6 +1170,11 @@ parse_args() {
         esac
     done
 
+    if [[ -n "$SETUP_KEY_FILE" ]]; then
+        [[ "$KEY_FROM_ARG" == "true" ]] && usage_error "Укажите либо --key, либо --setup-key-file"
+        load_setup_key_file "$SETUP_KEY_FILE"
+    fi
+
     case "$RUN_MODE" in
         init)
             # init без команды = install
@@ -980,11 +1217,12 @@ prompt_setup_key() {
         echo -e "${BLUE}Текущий setup-key:${NC} ${SETUP_KEY:0:8}...${SETUP_KEY: -8}"
         echo ""
         local new_key=""
-        prompt_read new_key "Введите новый setup-key (или Enter для использования текущего): " "$SETUP_KEY"
+        prompt_read new_key "Введите новый setup-key (или Enter для использования текущего): " "$SETUP_KEY" || true
         SETUP_KEY="$new_key"
     else
         while [[ -z "$SETUP_KEY" ]]; do
-            prompt_read SETUP_KEY "Введите setup-key: " ""
+            # EOF без ключа — выходим, а не крутим цикл бесконечно
+            prompt_read SETUP_KEY "Введите setup-key: " "" || return 1
             if [[ -z "$SETUP_KEY" ]]; then
                 print_error "Setup key обязателен!"
             fi
@@ -993,7 +1231,8 @@ prompt_setup_key() {
 }
 
 show_menu() {
-    clear
+    # без TERM `clear` завершается с ошибкой и под set -e убивал меню
+    clear 2>/dev/null || true
     print_banner
     echo -e "${CYAN}Выберите действие:${NC}"
     echo ""
@@ -1007,6 +1246,13 @@ show_menu() {
     echo ""
 }
 
+# Ввод закончился (EOF): выходим из меню вместо бесконечного цикла
+menu_input_closed() {
+    echo ""
+    print_info "Ввод закончился (EOF), выход из меню"
+    exit 0
+}
+
 run_interactive_menu() {
     check_root "menu"
     detect_os
@@ -1014,43 +1260,47 @@ run_interactive_menu() {
     while true; do
         show_menu
         local choice=""
-        prompt_read choice "Ваш выбор [0-6]: " ""
+        prompt_read choice "Ваш выбор [0-6]: " "" || menu_input_closed
         echo ""
 
+        # run_isolated: ошибка команды не убивает меню, но set -e внутри работает
         case $choice in
             1)
-                prompt_setup_key
+                prompt_setup_key || menu_input_closed
                 echo ""
-                # подоболочка: ошибка установки не должна убивать меню
-                if ( cmd_install ); then
+                run_isolated cmd_install
+                if [[ "$ISOLATED_RC" -eq 0 ]]; then
                     echo ""
-                    pause_if_interactive
                 else
-                    print_error "Установка не удалась (код $?)"
-                    pause_if_interactive
+                    print_error "Установка не удалась (код $ISOLATED_RC)"
                 fi
+                pause_if_interactive
                 ;;
             2)
-                ( cmd_update ) || print_warning "Обновление завершилось с ошибкой"
+                run_isolated cmd_update
+                [[ "$ISOLATED_RC" -eq 0 ]] || print_warning "Обновление завершилось с ошибкой"
                 echo ""
                 pause_if_interactive
                 ;;
             3)
-                prompt_setup_key
+                prompt_setup_key || menu_input_closed
                 echo ""
-                if ( cmd_connect ); then
+                run_isolated cmd_connect
+                if [[ "$ISOLATED_RC" -eq 0 ]]; then
                     echo ""
                 else
-                    print_error "Подключение не удалось (код $?)"
+                    print_error "Подключение не удалось (код $ISOLATED_RC)"
                 fi
                 pause_if_interactive
                 ;;
             4)
-                ( cmd_disconnect ) || print_warning "Отключение не удалось"
+                run_isolated cmd_disconnect
+                [[ "$ISOLATED_RC" -eq 0 ]] || print_warning "Отключение не удалось"
                 echo ""
                 pause_if_interactive
                 ;;
             5)
+                # status только читает состояние; код 1 = «не подключен», не ошибка
                 ( cmd_status ) || print_warning "NetBird не подключен"
                 echo ""
                 pause_if_interactive
@@ -1058,11 +1308,12 @@ run_interactive_menu() {
             6)
                 if confirm_action "Вы уверены, что хотите удалить NetBird?"; then
                     local purge=""
-                    prompt_read purge "Удалить также конфиги (/etc/netbird)? (y/N): " "n"
+                    prompt_read purge "Удалить также конфиги (/etc/netbird)? (y/N): " "n" || true
                     if [[ "$purge" =~ ^[Yy]$ ]]; then
                         PURGE_CONFIG=true
                     fi
-                    ( cmd_uninstall ) || print_warning "Удаление завершилось с ошибкой"
+                    run_isolated cmd_uninstall
+                    [[ "$ISOLATED_RC" -eq 0 ]] || print_warning "Удаление завершилось с ошибкой"
                 fi
                 echo ""
                 pause_if_interactive
@@ -1082,17 +1333,32 @@ run_interactive_menu() {
 # ==================== Режим init (cloud-init / provisioning) ====================
 
 run_init_mode() {
+    # init умеет только install; остальные команды — через ansible-режим
+    case "$COMMAND" in
+        install) ;;
+        help)
+            show_help
+            exit 0
+            ;;
+        *)
+            echo "FAILED: init mode supports only install (got: $COMMAND)" >&2
+            echo "Use: $0 ansible $COMMAND" >&2
+            exit 2
+            ;;
+    esac
+
     if [[ -z "$SETUP_KEY" ]]; then
         echo "FAILED: Setup key is required for init mode" >&2
         echo "Usage: $0 init --key YOUR-SETUP-KEY" >&2
         exit 2
     fi
 
-    # Тихий авто-install: FORCE/QUIET уже установлены в parse_args.
+    # Тихий авто-install: QUIET уже установлен в parse_args (FORCE — только явно).
     # Подоболочка ловит exit-коды cmd_install, чтобы вывести FAILED и вернуть
     # корректный код в cloud-init.
     local rc=0
-    ( cmd_install ) || rc=$?
+    run_isolated cmd_install
+    rc=$ISOLATED_RC
     if [[ "$rc" -eq 0 ]]; then
         echo "OK: NetBird installed and connected"
         exit 0
@@ -1107,44 +1373,49 @@ run_ansible_mode() {
     case $COMMAND in
         install|connect)
             if [[ -z "$SETUP_KEY" ]]; then
-                echo "FAILED: Setup key is required. Use --key or NETBIRD_SETUP_KEY env var" >&2
+                echo "FAILED: Setup key is required. Use --key, --setup-key-file or NETBIRD_SETUP_KEY env var" >&2
                 exit 2
             fi
             ;;
     esac
 
-    # Команды выполняются в подоболочках: exit-коды не прерывают вывод OK/FAILED
+    # Команды выполняются в подоболочках (run_isolated): exit-коды не прерывают
+    # вывод OK/FAILED, а set -e внутри команд продолжает работать
     local rc=0
     case $COMMAND in
         install)
-            if ( cmd_install ); then
+            run_isolated cmd_install
+            if [[ "$ISOLATED_RC" -eq 0 ]]; then
                 echo "OK: NetBird installed and connected"
             else
-                rc=$?
+                rc=$ISOLATED_RC
                 echo "FAILED: NetBird installation failed" >&2
             fi
             ;;
         update)
-            if ( cmd_update ); then
+            run_isolated cmd_update
+            if [[ "$ISOLATED_RC" -eq 0 ]]; then
                 echo "OK: NetBird updated"
             else
-                rc=$?
+                rc=$ISOLATED_RC
                 echo "FAILED: Update failed" >&2
             fi
             ;;
         connect)
-            if ( cmd_connect ); then
+            run_isolated cmd_connect
+            if [[ "$ISOLATED_RC" -eq 0 ]]; then
                 echo "OK: NetBird connected"
             else
-                rc=$?
+                rc=$ISOLATED_RC
                 echo "FAILED: Connection failed" >&2
             fi
             ;;
         disconnect)
-            if ( cmd_disconnect ); then
+            run_isolated cmd_disconnect
+            if [[ "$ISOLATED_RC" -eq 0 ]]; then
                 echo "OK: NetBird disconnected"
             else
-                rc=$?
+                rc=$ISOLATED_RC
                 echo "FAILED: Disconnect failed" >&2
             fi
             ;;
@@ -1161,10 +1432,11 @@ run_ansible_mode() {
             exit 1
             ;;
         uninstall)
-            if ( cmd_uninstall ); then
+            run_isolated cmd_uninstall
+            if [[ "$ISOLATED_RC" -eq 0 ]]; then
                 echo "OK: NetBird uninstalled"
             else
-                rc=$?
+                rc=$ISOLATED_RC
                 echo "FAILED: Uninstall failed" >&2
             fi
             ;;
