@@ -32,6 +32,7 @@ Blocks: `managed-files`, `caddyfile-template`, `caddy-safety`, `caddyfile-migrat
 | `test-caddy-safety.sh` | domain collection, catch-all opt-in, validate-before-reload, health check, automatic rollback, and the 11.09 incident replayed through `migrate_caddyfile` |
 | `test-no-unguarded-writes.sh` | structural scan: every write to a managed config path must be gated |
 | `test-remnanode-version.sh` | old package-based and new bundled node versions, menu/status output with built-in or external Xray, and missing metadata |
+| `test-remnanode-safety.sh` | RemnaNode and the standalone Xray updater: bounded, non-fatal IP lookup; checksum-verified, test-run Xray swap with `xray.bak` rollback; set -e-safe volume counting; pull retry status; running-only status; per-command `--help`/`-n`; `.env` permissions; node-service-only compose edits |
 | `test-selfsteal-server-choice.sh` | the installer's Caddy/Nginx question: Enter/1/2, retry on bad input, and no prompt with `--caddy`/`--nginx`, `--force`, no TTY or an existing install |
 | `test-netbird.sh` | `netbird.sh`: install detection after removal (bash hash), in-place `update` that never removes NetBird, `init` not forcing a reinstall, errexit inside menu/init/ansible wrappers, UFW `Status: inactive`, menu exit on EOF without `TERM`, `--setup-key-file`, quiet-mode logging, `init <cmd>` rejection |
 

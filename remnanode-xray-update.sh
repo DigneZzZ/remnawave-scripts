@@ -1,5 +1,5 @@
 #!/bin/bash
-# Version: 1.0.0
+# Version: 1.1.0
 # RemnaNode Xray-core Updater
 # Created by DigneZzZ
 
@@ -20,6 +20,10 @@ CYAN='\033[0;36m'
 WHITE='\033[1;37m'
 GRAY='\033[0;37m'
 NC='\033[0m'
+
+DATA_DIR="/var/lib/remnanode"
+XRAY_FILE="$DATA_DIR/xray"
+XRAY_INSTALLED_VERSION=""
 
 # Colored output function
 
@@ -65,42 +69,65 @@ identify_the_operating_system_and_architecture() {
     fi
 }
 
-# Find RemnaNode directory
+# Find RemnaNode directory. Only a directory whose docker-compose.yml runs the
+# remnawave/node image is accepted, so the panel's /opt/remnawave (or any other
+# *remna* project) is never edited by mistake. REMNANODE_DIR may be preset.
 find_remnanode_directory() {
+    if [ -n "$REMNANODE_DIR" ]; then
+        if is_node_compose_file "$REMNANODE_DIR/docker-compose.yml"; then
+            colorized_echo green "Using RemnaNode directory: $REMNANODE_DIR"
+            return 0
+        fi
+        colorized_echo red "$REMNANODE_DIR/docker-compose.yml does not use the remnawave/node image"
+        exit 1
+    fi
+
     local possible_paths=(
         "/opt/remnanode"
         "/opt/remna"
         "/var/lib/remnanode"
         "/var/lib/remna"
     )
-    
+
     colorized_echo blue "Searching for RemnaNode directory..."
-    
+
+    local path
     for path in "${possible_paths[@]}"; do
-        if [ -d "$path" ] && [ -f "$path/docker-compose.yml" ]; then
+        if is_node_compose_file "$path/docker-compose.yml"; then
             REMNANODE_DIR="$path"
             colorized_echo green "Found RemnaNode directory: $REMNANODE_DIR"
             return 0
         fi
     done
-    
-    local found_dirs=$(find / -type d -name "*remna*" -exec test -f "{}/docker-compose.yml" \; -print 2>/dev/null)
-    
-    if [ -n "$found_dirs" ]; then
-        local first_dir=$(echo "$found_dirs" | head -1)
-        REMNANODE_DIR="$first_dir"
-        colorized_echo green "Found RemnaNode directory: $REMNANODE_DIR"
-        return 0
+
+    local found_dir=""
+    while IFS= read -r path; do
+        if is_node_compose_file "$path/docker-compose.yml"; then
+            found_dir="$path"
+            break
+        fi
+    done < <(find / -maxdepth 4 -type d -name "*remna*" -not -path "/proc/*" 2>/dev/null)
+
+    if [ -n "$found_dir" ]; then
+        colorized_echo yellow "Found a RemnaNode installation at: $found_dir"
+        read -p "Use this directory? (y/n): " -r confirm_dir
+        if [[ $confirm_dir =~ ^[Yy]$ ]]; then
+            REMNANODE_DIR="$found_dir"
+            return 0
+        fi
+        colorized_echo yellow "Run again with REMNANODE_DIR=/path/to/node to choose the directory."
+        exit 1
     fi
-    
+
     colorized_echo red "RemnaNode directory not found!"
-    colorized_echo yellow "Make sure RemnaNode is installed and contains docker-compose.yml file"
+    colorized_echo yellow "Make sure RemnaNode is installed and its docker-compose.yml uses the remnawave/node image"
+    colorized_echo yellow "or set REMNANODE_DIR=/path/to/node"
     exit 1
 }
 
 # Get current Xray version
 get_current_xray_core_version() {
-    local xray_file="/var/lib/remnanode/xray"
+    local xray_file="$XRAY_FILE"
     if [ -f "$xray_file" ]; then
         version_output=$("$xray_file" -version 2>/dev/null)
         if [ $? -eq 0 ]; then
@@ -169,7 +196,7 @@ fetch_versions() {
             if [ -n "$current_version" ] && [ $count -lt $max_count ]; then
                 versions+=("$current_version")
                 prereleases+=("$is_prerelease")
-                ((count++))
+                count=$((count + 1))
             fi
             current_version=""
         fi
@@ -247,17 +274,13 @@ get_xray_core() {
     identify_the_operating_system_and_architecture
     clear
     
-    local show_prereleases=false
-    
-    if ! fetch_versions "$show_prereleases"; then
-        # Стабильных релизов может не оказаться в выборке GitHub (XTLS помечает
-        # pre-release почти все релизы). Не вылетаем, а откатываемся на показ
-        # всех релизов — иначе до меню с опцией A вообще не добраться.
-        colorized_echo yellow "   Falling back to all releases (incl. pre-releases)..."
-        show_prereleases=true
-        fetch_versions "$show_prereleases" || exit 1
-    fi
-    
+    # Show all releases, newest first (as remnanode.sh does): the newest node
+    # needs the newest Xray-core, which XTLS usually ships as a pre-release.
+    # S still switches to stable releases only.
+    local show_prereleases=true
+
+    fetch_versions "$show_prereleases" || exit 1
+
     while true; do
         print_menu
         echo -n -e "\033[1;37m> \033[0m"
@@ -271,7 +294,8 @@ get_xray_core() {
             echo
             if [ "$selected_prerelease" = "true" ]; then
                 colorized_echo yellow "⚠️  Selected pre-release version: $selected_version"
-                colorized_echo cyan "   Pre-releases may contain bugs and are not recommended for production."
+                colorized_echo cyan "   XTLS ships most releases as pre-releases, and the current node needs a recent one."
+                colorized_echo cyan "   The previous binary is kept as xray.bak in case you need to roll back."
                 read -p "Are you sure you want to continue? (y/n): " -r confirm_prerelease
                 if [[ ! $confirm_prerelease =~ ^[Yy]$ ]]; then
                     colorized_echo red "❌ Installation cancelled."
@@ -356,50 +380,136 @@ get_xray_core() {
         colorized_echo green "✅ Packages installed successfully"
     fi
     
-    mkdir -p /var/lib/remnanode
-    cd /var/lib/remnanode
-    
-    xray_filename="Xray-linux-$ARCH.zip"
-    xray_download_url="https://github.com/XTLS/Xray-core/releases/download/${selected_version}/${xray_filename}"
-    
-    colorized_echo blue "📥 Downloading Xray-core $selected_version..."
-    colorized_echo cyan "   URL: $xray_download_url"
-    
-    if wget "${xray_download_url}" -q --show-progress; then
-        colorized_echo green "✅ Download completed successfully"
-    else
-        colorized_echo red "❌ Download error!"
+    if ! install_xray_release "$selected_version"; then
+        colorized_echo red "❌ Xray-core $selected_version was not installed."
         colorized_echo cyan "   Check internet connection or try another version."
         exit 1
     fi
-    
-    colorized_echo blue "📦 Extracting Xray-core..."
-    if unzip -o "${xray_filename}" -d "/var/lib/remnanode" >/dev/null 2>&1; then
-        colorized_echo green "✅ Extraction completed successfully"
-        
-        # Set permissions for executable
-        chmod +x "/var/lib/remnanode/xray"
-        
-        # Check what files were extracted
-        colorized_echo blue "📋 Extracted files:"
-        if [ -f "/var/lib/remnanode/xray" ]; then
-            colorized_echo green "   ✅ xray executable"
-        fi
-        if [ -f "/var/lib/remnanode/geoip.dat" ]; then
-            colorized_echo green "   ✅ geoip.dat"
-        fi
-        if [ -f "/var/lib/remnanode/geosite.dat" ]; then
-            colorized_echo green "   ✅ geosite.dat"
-        fi
-    else
-        colorized_echo red "❌ Extraction error!"
-        colorized_echo cyan "   The downloaded file may be corrupted."
-        exit 1
-    fi
-    
-    rm "${xray_filename}"
-    
+
     colorized_echo green "🎉 Xray-core $selected_version installation completed!"
+}
+
+# ============================================
+# Safe Xray-core replacement
+#
+# The release archive is downloaded into a private temp dir (explicit output
+# path, so a stale zip in $DATA_DIR can never be extracted instead), checked
+# against the SHA2-256 line of the release's .dgst file, extracted there and
+# test-run. Only a binary that runs replaces $XRAY_FILE; the previous one is
+# kept as xray.bak and restored if the swapped-in binary does not start.
+# On any failure the live files are left untouched and 1 is returned.
+# ============================================
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# Put xray.bak back (or remove a binary that had no predecessor).
+restore_xray_backup() {
+    if [ -f "$XRAY_FILE.bak" ]; then
+        cp -p "$XRAY_FILE.bak" "$XRAY_FILE.new" && mv -f "$XRAY_FILE.new" "$XRAY_FILE"
+    else
+        rm -f "$XRAY_FILE"
+    fi
+}
+
+# Body of install_xray_release; runs in a `|| rc=$?` context, so every step
+# checks its own status instead of relying on set -e.
+stage_and_swap_xray() {
+    local version="$1" work="$2"
+    local zip_name="Xray-linux-${ARCH}.zip"
+    local url="https://github.com/XTLS/Xray-core/releases/download/${version}/${zip_name}"
+    local zip="$work/$zip_name" extract="$work/extract"
+    local expected="" actual new_version had_previous=false
+
+    colorized_echo blue "📥 Downloading Xray-core ${version}..."
+    if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "$zip" "$url"; then
+        colorized_echo red "❌ Download failed: $url"
+        return 1
+    fi
+
+    if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$zip.dgst" "$url.dgst" 2>/dev/null; then
+        expected=$(sed -n 's/^SHA2-256=[[:space:]]*\([0-9A-Fa-f]\{64\}\).*/\1/p' "$zip.dgst" | head -n1 | tr 'A-F' 'a-f')
+    fi
+    if [ -n "$expected" ]; then
+        actual=$(file_sha256 "$zip" | tr 'A-F' 'a-f')
+        if [ "$actual" != "$expected" ]; then
+            colorized_echo red "❌ SHA-256 mismatch for $zip_name — the download is corrupted or was tampered with."
+            colorized_echo red "   expected: $expected"
+            colorized_echo red "   actual:   ${actual:-<none>}"
+            return 1
+        fi
+        colorized_echo green "✅ SHA-256 checksum verified"
+    else
+        colorized_echo yellow "⚠️  No checksum (.dgst) available for this release — integrity not verified"
+    fi
+
+    mkdir -p "$extract"
+    if ! unzip -q -o "$zip" -d "$extract" >/dev/null 2>&1 || [ ! -f "$extract/xray" ]; then
+        colorized_echo red "❌ Failed to extract xray from $zip_name"
+        return 1
+    fi
+    chmod +x "$extract/xray"
+
+    # Check the binary's own exit status, not that of a pipeline after it.
+    if ! new_version=$("$extract/xray" version 2>/dev/null); then
+        colorized_echo red "❌ The downloaded Xray-core does not run on this system; the current one is kept."
+        return 1
+    fi
+    new_version=$(printf '%s\n' "$new_version" | head -n1 | awk '{print $2}')
+
+    mkdir -p "$DATA_DIR" || return 1
+    if [ -f "$XRAY_FILE" ]; then
+        had_previous=true
+        cp -p "$XRAY_FILE" "$XRAY_FILE.bak" || return 1
+    else
+        rm -f "$XRAY_FILE.bak"
+    fi
+
+    # Stage next to the target so the final mv is an atomic rename.
+    if ! { cp "$extract/xray" "$XRAY_FILE.new" && chmod 755 "$XRAY_FILE.new" && mv -f "$XRAY_FILE.new" "$XRAY_FILE"; }; then
+        rm -f "$XRAY_FILE.new"
+        colorized_echo red "❌ Failed to install $XRAY_FILE"
+        restore_xray_backup
+        return 1
+    fi
+    if ! "$XRAY_FILE" version >/dev/null 2>&1; then
+        colorized_echo red "❌ Installed Xray-core failed to start; restoring the previous binary."
+        restore_xray_backup
+        return 1
+    fi
+
+    local geo target
+    for geo in geoip.dat geosite.dat; do
+        [ -f "$extract/$geo" ] || continue
+        target="$DATA_DIR/$geo"
+        if ! { cp "$extract/$geo" "$target.new" && mv -f "$target.new" "$target"; }; then
+            rm -f "$target.new"
+            colorized_echo yellow "⚠️  Could not update $target"
+        fi
+    done
+
+    XRAY_INSTALLED_VERSION="$new_version"
+    colorized_echo green "✅ Xray-core ${new_version:-$version} installed at $XRAY_FILE"
+    if [ "$had_previous" = true ]; then
+        colorized_echo gray "   Previous binary kept at $XRAY_FILE.bak"
+    fi
+    return 0
+}
+
+install_xray_release() {
+    local version="$1" work rc=0
+    XRAY_INSTALLED_VERSION=""
+    work=$(mktemp -d "${TMPDIR:-/tmp}/remnanode-xray.XXXXXX") || return 1
+    # shellcheck disable=SC2064  # expand $work now: it is local to this call
+    trap "rm -rf '$work'; exit 130" INT TERM
+    stage_and_swap_xray "$version" "$work" || rc=$?
+    trap - INT TERM
+    rm -rf "$work"
+    return "$rc"
 }
 
 # Backup management
@@ -476,98 +586,132 @@ escape_for_sed() {
     echo "$text" | sed 's/[]\.*^$()+?{|[]/\\&/g' | sed 's/\t/\\t/g'
 }
 
-# Update docker-compose.yml configuration
+# True when a compose file runs the remnawave/node image (not the panel or
+# anything else that happens to live in a *remna* directory).
+is_node_compose_file() {
+    [ -f "$1" ] && grep -qE '^[[:space:]]*image:[[:space:]]*["'"'"']?[^[:space:]]*remnawave/node([:@"'"'"'[:space:]]|$)' "$1"
+}
+
+# Print "<first line> <last non-blank line>" of the service whose image is
+# remnawave/node. Prints nothing when there is no such service.
+find_node_service_range() {
+    awk '
+        function close_svc(e) {
+            if (cur && cur_is_node && !done) { print cur, e; done = 1 }
+        }
+        /^services:[[:space:]]*$/ { ins = 1; next }
+        ins && /^[^[:space:]#]/ { close_svc(last); ins = 0; next }
+        ins {
+            if ($0 ~ /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*$/) {
+                ind = $0; sub(/[^[:space:]].*/, "", ind)
+                if (sind == "") sind = ind
+                if (ind == sind) { close_svc(last); cur = NR; cur_is_node = 0 }
+            }
+            if (cur && $0 ~ /^[[:space:]]+image:[[:space:]]*["\047]?[^[:space:]]*remnawave\/node/) cur_is_node = 1
+            if ($0 !~ /^[[:space:]]*$/) last = NR
+        }
+        END { if (ins) close_svc(last) }
+    ' "$1"
+}
+
+# Update docker-compose.yml configuration: mount the external Xray (and geo
+# files) into the remnawave/node service only. Other services in the same file
+# are never touched.
 update_docker_compose() {
     local compose_file="$REMNANODE_DIR/docker-compose.yml"
-    local xray_file="/var/lib/remnanode/xray"
-    local geoip_file="/var/lib/remnanode/geoip.dat"
-    local geosite_file="/var/lib/remnanode/geosite.dat"
-    
+    local xray_file="$XRAY_FILE"
+    local geoip_file="$DATA_DIR/geoip.dat"
+    local geosite_file="$DATA_DIR/geosite.dat"
+
     if [ ! -f "$compose_file" ]; then
         colorized_echo red "docker-compose.yml file not found in $REMNANODE_DIR"
         exit 1
     fi
-    
+
+    local range svc_start svc_end
+    range=$(find_node_service_range "$compose_file")
+    if [ -z "$range" ]; then
+        colorized_echo red "No service using the remnawave/node image found in $compose_file"
+        exit 1
+    fi
+    svc_start=${range% *}
+    svc_end=${range#* }
+
     colorized_echo blue "Creating backup of docker-compose.yml..."
-    backup_file=$(create_backup "$compose_file")
-    if [ $? -eq 0 ]; then
+    if backup_file=$(create_backup "$compose_file"); then
         colorized_echo green "Backup created: $backup_file"
     else
         colorized_echo red "Failed to create backup"
         exit 1
     fi
-    
-    local service_indent=$(get_service_property_indentation "$compose_file")
-    local indent_type=""
-    if [[ "$service_indent" =~ $'\t' ]]; then
-        indent_type=$'\t'
-    else
-        indent_type="  "
-    fi
-    local volume_item_indent="${service_indent}${indent_type}"
-    
-    local escaped_service_indent=$(escape_for_sed "$service_indent")
-    local escaped_volume_item_indent=$(escape_for_sed "$volume_item_indent")
 
-    if grep -q "^${escaped_service_indent}volumes:" "$compose_file"; then
-        # Remove existing xray-related volumes using # as delimiter to avoid issues with / in paths
-        sed -i "\#$xray_file#d" "$compose_file"
-        sed -i "\#geoip\.dat#d" "$compose_file"
-        sed -i "\#geosite\.dat#d" "$compose_file"
-        
-        # Create temporary file with volume mounts
-        temp_volumes=$(mktemp)
-        echo "${volume_item_indent}- $xray_file:/usr/local/bin/xray" > "$temp_volumes"
-        if [ -f "$geoip_file" ]; then
-            echo "${volume_item_indent}- $geoip_file:/usr/local/share/xray/geoip.dat" >> "$temp_volumes"
-        fi
-        if [ -f "$geosite_file" ]; then
-            echo "${volume_item_indent}- $geosite_file:/usr/local/share/xray/geosite.dat" >> "$temp_volumes"
-        fi
-        
-        # Insert volumes after the volumes: line
-        sed -i "/^${escaped_service_indent}volumes:/r $temp_volumes" "$compose_file"
-        rm "$temp_volumes"
-        colorized_echo green "Updated Xray volumes in existing volumes section"
-        
-    elif grep -q "^${escaped_service_indent}# volumes:" "$compose_file"; then
-        sed -i "s|^${escaped_service_indent}# volumes:|${service_indent}volumes:|g" "$compose_file"
-        
-        # Create temporary file with volume mounts
-        temp_volumes=$(mktemp)
-        echo "${volume_item_indent}- $xray_file:/usr/local/bin/xray" > "$temp_volumes"
-        if [ -f "$geoip_file" ]; then
-            echo "${volume_item_indent}- $geoip_file:/usr/local/share/xray/geoip.dat" >> "$temp_volumes"
-        fi
-        if [ -f "$geosite_file" ]; then
-            echo "${volume_item_indent}- $geosite_file:/usr/local/share/xray/geosite.dat" >> "$temp_volumes"
-        fi
-        
-        # Insert volumes after the volumes: line
-        sed -i "/^${escaped_service_indent}volumes:/r $temp_volumes" "$compose_file"
-        rm "$temp_volumes"
-        colorized_echo green "Uncommented volumes section and added Xray volumes"
-        
+    # Indentation of the service's properties, taken from its first property.
+    local prop_indent item_indent
+    prop_indent=$(sed -n "$((svc_start + 1)),${svc_end}p" "$compose_file" \
+        | grep -vE '^[[:space:]]*(#|$)' | head -n1 | sed 's/[^[:space:]].*//')
+    [ -n "$prop_indent" ] || prop_indent="    "
+    if [[ "$prop_indent" == *$'\t'* ]]; then
+        item_indent="${prop_indent}"$'\t'
     else
-        # Create temporary file with volumes section
-        temp_volumes=$(mktemp)
-        echo "${service_indent}volumes:" > "$temp_volumes"
-        echo "${volume_item_indent}- $xray_file:/usr/local/bin/xray" >> "$temp_volumes"
-        if [ -f "$geoip_file" ]; then
-            echo "${volume_item_indent}- $geoip_file:/usr/local/share/xray/geoip.dat" >> "$temp_volumes"
-        fi
-        if [ -f "$geosite_file" ]; then
-            echo "${volume_item_indent}- $geosite_file:/usr/local/share/xray/geosite.dat" >> "$temp_volumes"
-        fi
-        
-        # Insert volumes section after restart: always
-        sed -i "/^${escaped_service_indent}restart: always/r $temp_volumes" "$compose_file"
-        rm "$temp_volumes"
-        colorized_echo green "Added new volumes section with Xray volumes"
+        item_indent="${prop_indent}  "
     fi
-    
+
+    local mode=none
+    if sed -n "${svc_start},${svc_end}p" "$compose_file" | grep -qxE "${prop_indent}volumes:[[:space:]]*"; then
+        mode=active
+    elif sed -n "${svc_start},${svc_end}p" "$compose_file" | grep -qxE "${prop_indent}#[[:space:]]*volumes:[[:space:]]*"; then
+        mode=commented
+    fi
+
+    local mounts new_file
+    mounts=$(mktemp)
+    new_file=$(mktemp)
+    echo "${item_indent}- $xray_file:/usr/local/bin/xray" > "$mounts"
+    if [ -f "$geoip_file" ]; then
+        echo "${item_indent}- $geoip_file:/usr/local/share/xray/geoip.dat" >> "$mounts"
+    fi
+    if [ -f "$geosite_file" ]; then
+        echo "${item_indent}- $geosite_file:/usr/local/share/xray/geosite.dat" >> "$mounts"
+    fi
+
+    awk -v s="$svc_start" -v e="$svc_end" -v pi="$prop_indent" -v mode="$mode" \
+        -v mounts="$mounts" -v xray="$xray_file" '
+        BEGIN { while ((getline l < mounts) > 0) m = m l "\n" }
+        NR < s || NR > e { print; next }
+        # Old Xray / geo mounts of this service are replaced, not duplicated.
+        index($0, xray) || $0 ~ /geoip\.dat|geosite\.dat/ {
+            if (NR == e && !done) { printf "%svolumes:\n%s", pi, m; done = 1 }
+            next
+        }
+        {
+            t = $0; sub(/[[:space:]]+$/, "", t)
+            if (!done && mode == "active" && t == pi "volumes:") {
+                print; printf "%s", m; done = 1; next
+            }
+            if (!done && mode == "commented" && t ~ ("^" pi "#[[:space:]]*volumes:$")) {
+                print pi "volumes:"; printf "%s", m; done = 1; next
+            }
+            print
+            if (NR == e && !done) { printf "%svolumes:\n%s", pi, m; done = 1 }
+        }
+    ' "$compose_file" > "$new_file"
+    rm -f "$mounts"
+
+    if ! cat "$new_file" > "$compose_file"; then
+        rm -f "$new_file"
+        colorized_echo red "Failed to write $compose_file"
+        restore_backup "$backup_file" "$compose_file"
+        exit 1
+    fi
+    rm -f "$new_file"
+
+    case "$mode" in
+        active) colorized_echo green "Updated Xray volumes in existing volumes section" ;;
+        commented) colorized_echo green "Uncommented volumes section and added Xray volumes" ;;
+        *) colorized_echo green "Added new volumes section with Xray volumes" ;;
+    esac
     colorized_echo green "docker-compose.yml configuration updated"
-    
+
     # Show what was mounted
     colorized_echo blue "📋 Mounted volumes:"
     colorized_echo green "   ✅ xray → /usr/local/bin/xray"
@@ -634,12 +778,14 @@ main() {
     colorized_echo blue "📋 Installation details:"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Version:" "$selected_version"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Architecture:" "$ARCH"
-    printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Install path:" "/var/lib/remnanode/xray"
+    printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Install path:" "$XRAY_FILE"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "RemnaNode:" "$REMNANODE_DIR"
     
     echo
     colorized_echo blue "🔍 Checking installation..."
-    if installed_version=$("/var/lib/remnanode/xray" -version 2>/dev/null | head -n1 | awk '{print $2}'); then
+    # Check the binary's own exit status, not that of a pipeline after it.
+    if installed_version=$("$XRAY_FILE" version 2>/dev/null); then
+        installed_version=$(printf '%s\n' "$installed_version" | head -n1 | awk '{print $2}')
         colorized_echo green "✅ Xray-core working correctly"
         printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Running version:" "$installed_version"
     else

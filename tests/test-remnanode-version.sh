@@ -25,6 +25,7 @@ load_node_function get_container_xray_version
 load_node_function get_current_xray_core_version
 load_node_function main_menu
 load_node_function status_command
+load_node_function resolve_node_ip
 
 SANDBOX=$(mktemp -d)
 trap 'rm -rf "$SANDBOX"' EXIT

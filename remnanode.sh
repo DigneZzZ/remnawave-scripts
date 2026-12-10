@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Version: 4.6.2
+# Version: 4.6.3
 set -e
-SCRIPT_VERSION="4.6.2"
+SCRIPT_VERSION="4.6.3"
 
 # Original invocation, captured before any shifting, so a self-update can
 # re-exec the new script with exactly the command the user typed.
@@ -61,6 +61,12 @@ AUTORESTART_SUBCOMMAND=""
 AUTORESTART_HOUR=""
 AUTORESTART_MINUTE=""
 AUTORESTART_SCHEDULE=""
+
+# Per-command options (up/restart: -n/--no-logs, logs: -n/--no-follow) are
+# collected here and forwarded to the command; `<cmd> --help` is deferred until
+# the functions below are defined.
+COMMAND_ARGS=()
+SHOW_COMMAND_HELP="false"
 
 while [[ $# -gt 0 ]]; do
     key="$1"
@@ -220,8 +226,17 @@ while [[ $# -gt 0 ]]; do
             fi
         ;;
         --help|-h)
-            show_command_help "$COMMAND"
-            exit 0
+            SHOW_COMMAND_HELP="true"
+            shift
+        ;;
+        -n|--no-logs|--no-follow)
+            if [[ "$COMMAND" == "up" || "$COMMAND" == "restart" || "$COMMAND" == "logs" ]]; then
+                COMMAND_ARGS+=("$1")
+            else
+                echo "Error: $1 is only allowed with 'up', 'restart' or 'logs' commands."
+                exit 1
+            fi
+            shift
         ;;
         enable|disable|status|test)
             if [[ "$COMMAND" == "auto-restart" ]]; then
@@ -293,13 +308,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Fetch IP address from ipinfo.io API
-NODE_IP=$(curl -s -4 ifconfig.io)
-
-# If the IPv4 retrieval is empty, attempt to retrieve the IPv6 address
-if [ -z "$NODE_IP" ]; then
-    NODE_IP=$(curl -s -6 ifconfig.io)
-fi
+# The public IP is resolved lazily by resolve_node_ip, only by the commands
+# that display it: a lookup at startup made every command wait on (or, under
+# set -e, die silently with) an unreachable ifconfig.io.
+NODE_IP=""
 
 if [[ "$COMMAND" == "install" || "$COMMAND" == "install-script" ]] && [ -z "$APP_NAME" ]; then
     APP_NAME="remnanode"
@@ -374,6 +386,39 @@ colorized_echo() {
         "cyan") printf "\e[${style};96m${text}\e[0m\n" ;;
         *) echo "${text}" ;;
     esac
+}
+
+# Resolve the public IP once, on demand. Bounded by --max-time and never fatal
+# under set -e: a dead lookup service shows "unknown" instead of hanging or
+# killing the command. Anything that does not look like an address (an HTML
+# error page, a captive portal) is discarded.
+resolve_node_ip() {
+    [ -n "$NODE_IP" ] && return 0
+    local family candidate
+    for family in -4 -6; do
+        candidate=$(curl -s "$family" --connect-timeout 3 --max-time 5 ifconfig.io 2>/dev/null || true)
+        candidate=$(printf '%s' "$candidate" | tr -d '[:space:]')
+        if [[ "$candidate" =~ ^[0-9A-Fa-f.:]+$ ]] && [[ "$candidate" == *[.:]* ]]; then
+            NODE_IP="$candidate"
+            return 0
+        fi
+    done
+    NODE_IP="unknown"
+    return 0
+}
+
+# .env holds SECRET_KEY: create it (and its backups) owner-only before any
+# content is written, and tighten files left world-readable by older versions.
+prepare_secret_file() {
+    ( umask 077; : > "$1" ) && chmod 600 "$1"
+}
+
+secure_env_files() {
+    local f
+    for f in "$ENV_FILE" "$ENV_FILE".backup.*; do
+        [ -f "$f" ] && chmod 600 "$f" 2>/dev/null
+    done
+    return 0
 }
 
 check_running_as_root() {
@@ -618,7 +663,6 @@ is_port_occupied() {
 install_latest_xray_core() {
     identify_the_operating_system_and_architecture
     mkdir -p "$DATA_DIR"
-    cd "$DATA_DIR"
     
     # Fetch the newest release INCLUDING pre-releases.
     # GitHub's /releases/latest endpoint returns only the newest *stable* release, but
@@ -644,40 +688,134 @@ install_latest_xray_core() {
         detect_os
         install_package unzip
     fi
-    
-    xray_filename="Xray-linux-$ARCH.zip"
-    xray_download_url="https://github.com/XTLS/Xray-core/releases/download/${latest_release}/${xray_filename}"
-    
-    colorized_echo blue "Downloading Xray-core version ${latest_release}..."
-    wget "${xray_download_url}" -q
-    if [ $? -ne 0 ]; then
-        colorized_echo red "Error: Failed to download Xray-core."
+
+    if ! install_xray_release "$latest_release"; then
+        colorized_echo red "Error: Failed to install Xray-core ${latest_release}."
         exit 1
     fi
-    
-    colorized_echo blue "Extracting Xray-core..."
-    unzip -o "${xray_filename}" -d "$DATA_DIR" >/dev/null 2>&1
-    if [ $? -ne 0 ]; then
-        colorized_echo red "Error: Failed to extract Xray-core."
-        exit 1
+}
+
+# ============================================
+# Safe Xray-core replacement
+#
+# The release archive is downloaded into a private temp dir (explicit output
+# path, so a stale zip in $DATA_DIR can never be extracted instead), checked
+# against the SHA2-256 line of the release's .dgst file, extracted there and
+# test-run. Only a binary that runs replaces $XRAY_FILE; the previous one is
+# kept as xray.bak and restored if the swapped-in binary does not start.
+# On any failure the live files are left untouched and 1 is returned.
+# ============================================
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+# Put xray.bak back (or remove a binary that had no predecessor).
+restore_xray_backup() {
+    if [ -f "$XRAY_FILE.bak" ]; then
+        cp -p "$XRAY_FILE.bak" "$XRAY_FILE.new" && mv -f "$XRAY_FILE.new" "$XRAY_FILE"
+    else
+        rm -f "$XRAY_FILE"
+    fi
+}
+
+# Body of install_xray_release; runs in a `|| rc=$?` context, so every step
+# checks its own status instead of relying on set -e.
+stage_and_swap_xray() {
+    local version="$1" work="$2"
+    local zip_name="Xray-linux-${ARCH}.zip"
+    local url="https://github.com/XTLS/Xray-core/releases/download/${version}/${zip_name}"
+    local zip="$work/$zip_name" extract="$work/extract"
+    local expected="" actual new_version had_previous=false
+
+    colorized_echo blue "📥 Downloading Xray-core ${version}..."
+    if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "$zip" "$url"; then
+        colorized_echo red "❌ Download failed: $url"
+        return 1
     fi
 
-    rm "${xray_filename}"
-    chmod +x "$XRAY_FILE"
-    
-    # Check what files were extracted
-    colorized_echo blue "Extracted files:"
+    if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$zip.dgst" "$url.dgst" 2>/dev/null; then
+        expected=$(sed -n 's/^SHA2-256=[[:space:]]*\([0-9A-Fa-f]\{64\}\).*/\1/p' "$zip.dgst" | head -n1 | tr 'A-F' 'a-f')
+    fi
+    if [ -n "$expected" ]; then
+        actual=$(file_sha256 "$zip" | tr 'A-F' 'a-f')
+        if [ "$actual" != "$expected" ]; then
+            colorized_echo red "❌ SHA-256 mismatch for $zip_name — the download is corrupted or was tampered with."
+            colorized_echo red "   expected: $expected"
+            colorized_echo red "   actual:   ${actual:-<none>}"
+            return 1
+        fi
+        colorized_echo green "✅ SHA-256 checksum verified"
+    else
+        colorized_echo yellow "⚠️  No checksum (.dgst) available for this release — integrity not verified"
+    fi
+
+    mkdir -p "$extract"
+    if ! unzip -q -o "$zip" -d "$extract" >/dev/null 2>&1 || [ ! -f "$extract/xray" ]; then
+        colorized_echo red "❌ Failed to extract xray from $zip_name"
+        return 1
+    fi
+    chmod +x "$extract/xray"
+
+    # Check the binary's own exit status, not that of a pipeline after it.
+    if ! new_version=$("$extract/xray" version 2>/dev/null); then
+        colorized_echo red "❌ The downloaded Xray-core does not run on this system; the current one is kept."
+        return 1
+    fi
+    new_version=$(printf '%s\n' "$new_version" | head -n1 | awk '{print $2}')
+
+    mkdir -p "$DATA_DIR" || return 1
     if [ -f "$XRAY_FILE" ]; then
-        colorized_echo green "  ✅ xray executable"
+        had_previous=true
+        cp -p "$XRAY_FILE" "$XRAY_FILE.bak" || return 1
+    else
+        rm -f "$XRAY_FILE.bak"
     fi
-    if [ -f "$GEOIP_FILE" ]; then
-        colorized_echo green "  ✅ geoip.dat"
+
+    # Stage next to the target so the final mv is an atomic rename.
+    if ! { cp "$extract/xray" "$XRAY_FILE.new" && chmod 755 "$XRAY_FILE.new" && mv -f "$XRAY_FILE.new" "$XRAY_FILE"; }; then
+        rm -f "$XRAY_FILE.new"
+        colorized_echo red "❌ Failed to install $XRAY_FILE"
+        restore_xray_backup
+        return 1
     fi
-    if [ -f "$GEOSITE_FILE" ]; then
-        colorized_echo green "  ✅ geosite.dat"
+    if ! "$XRAY_FILE" version >/dev/null 2>&1; then
+        colorized_echo red "❌ Installed Xray-core failed to start; restoring the previous binary."
+        restore_xray_backup
+        return 1
     fi
-    
-    colorized_echo green "Xray-core (${latest_release}) installed at $XRAY_FILE"
+
+    local geo target
+    for geo in geoip.dat geosite.dat; do
+        [ -f "$extract/$geo" ] || continue
+        target="$DATA_DIR/$geo"
+        if ! { cp "$extract/$geo" "$target.new" && mv -f "$target.new" "$target"; }; then
+            rm -f "$target.new"
+            colorized_echo yellow "⚠️  Could not update $target"
+        fi
+    done
+
+    XRAY_INSTALLED_VERSION="$new_version"
+    colorized_echo green "✅ Xray-core ${new_version:-$version} installed at $XRAY_FILE"
+    if [ "$had_previous" = true ]; then
+        colorized_echo gray "   Previous binary kept at $XRAY_FILE.bak"
+    fi
+    return 0
+}
+
+install_xray_release() {
+    local version="$1" work rc=0
+    XRAY_INSTALLED_VERSION=""
+    work=$(mktemp -d "${TMPDIR:-/tmp}/remnanode-xray.XXXXXX") || return 1
+    # shellcheck disable=SC2064  # expand $work now: it is local to this call
+    trap "rm -rf '$work'; exit 130" INT TERM
+    stage_and_swap_xray "$version" "$work" || rc=$?
+    trap - INT TERM
+    rm -rf "$work"
+    return "$rc"
 }
 
 setup_log_rotation() {
@@ -1407,6 +1545,7 @@ install_remnanode() {
     fi
 
     colorized_echo blue "Generating .env file"
+    prepare_secret_file "$ENV_FILE"
     cat > "$ENV_FILE" <<EOL
 ### NODE ###
 NODE_PORT=$NODE_PORT
@@ -1524,6 +1663,25 @@ uninstall_remnanode() {
     fi
 }
 
+# Remove the host-side files this script created for the install: the
+# auto-restart cron job and its logrotate config, and the log logrotate config
+# when it is the one written for this install's $LOG_DIR.
+uninstall_remnanode_host_files() {
+    local f
+    for f in "/etc/cron.d/${APP_NAME}-autorestart" "/etc/logrotate.d/${APP_NAME}-autorestart"; do
+        if [ -f "$f" ]; then
+            colorized_echo yellow "Removing $f"
+            rm -f "$f"
+        fi
+    done
+    f="/etc/logrotate.d/remnanode"
+    if [ -f "$f" ] && grep -qF "$LOG_DIR/*.log" "$f"; then
+        colorized_echo yellow "Removing $f"
+        rm -f "$f"
+    fi
+    return 0
+}
+
 uninstall_remnanode_docker_images() {
     images=$(docker images | grep remnawave/node | awk '{print $3}')
     if [ -n "$images" ]; then
@@ -1609,6 +1767,11 @@ docker_pull_with_retry() {
 
         attempt=$((attempt + 1))
     done
+
+    # Reached when the last attempt failed on the IPv6 branch: the loop's own
+    # status is 0, so the failure has to be reported explicitly.
+    colorized_echo red "❌ Image pull failed after $max_retries attempts."
+    return 1
 }
 
 # True when the image docker-compose.yml points at is already in the local store.
@@ -1727,17 +1890,29 @@ is_remnanode_installed() {
     fi
 }
 
+# Containers exist (running or exited). down, uninstall and logs use this:
+# they are as useful for a crashed node as for a running one.
+remnanode_has_containers() {
+    is_remnanode_installed || return 1
+    detect_compose
+    [ -n "$($COMPOSE -f "$COMPOSE_FILE" ps -q -a 2>/dev/null)" ]
+}
+
 is_remnanode_up() {
     if ! is_remnanode_installed; then
         return 1
     fi
     
     detect_compose
-    if [ -z "$($COMPOSE -f $COMPOSE_FILE ps -q -a)" ]; then
-        return 1
-    else
-        return 0
-    fi
+    # `ps -q -a` also lists exited containers, so a crashed node looked "up".
+    # Only a container whose state is actually running counts.
+    local id
+    for id in $($COMPOSE -f "$COMPOSE_FILE" ps -q -a 2>/dev/null); do
+        if [ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" = "true" ]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Read the installed node, independently of the built-in or mounted Xray.
@@ -1842,6 +2017,7 @@ install_command() {
     echo
     
     echo -e "\033[1;37m🌐 Connection Information:\033[0m"
+    resolve_node_ip
     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;250m%s\033[0m\n" "IP Address:" "$NODE_IP"
     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;250m%s\033[0m\n" "Port:" "$NODE_PORT"
     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;250m%s:%s\033[0m\n" "Full URL:" "$NODE_IP" "$NODE_PORT"
@@ -1898,11 +2074,12 @@ uninstall_command() {
     fi
     
     detect_compose
-    if is_remnanode_up; then
+    if remnanode_has_containers; then
         down_remnanode
     fi
     uninstall_remnanode_script
     uninstall_remnanode
+    uninstall_remnanode_host_files
     uninstall_remnanode_docker_images
     
     read -p "Do you want to remove Remnanode data files too ($DATA_DIR)? (y/n) "
@@ -1992,7 +2169,7 @@ down_command() {
     
     detect_compose
     
-    if ! is_remnanode_up; then
+    if ! remnanode_has_containers; then
         colorized_echo red "Remnanode already down"
         exit 1
     fi
@@ -2103,7 +2280,7 @@ logs_command() {
     
     detect_compose
     
-    if ! is_remnanode_up; then
+    if ! remnanode_has_containers; then
         colorized_echo red "Remnanode is not up."
         exit 1
     fi
@@ -2182,6 +2359,7 @@ migrate_env_variables() {
     echo
     
     if [ "$env_type" = "env_file" ]; then
+        secure_env_files
         migrate_env_file
     elif [ "$env_type" = "inline" ]; then
         migrate_inline_env
@@ -2238,6 +2416,7 @@ migrate_env_file() {
     # Создаем backup
     local backup_file="${env_file}.backup.$(date +%Y%m%d_%H%M%S)"
     cp "$env_file" "$backup_file"
+    chmod 600 "$backup_file"
     colorized_echo green "✅ Backup created: $backup_file"
     
     # Выполняем миграцию
@@ -2372,6 +2551,7 @@ migrate_to_env_file() {
     local secret_key=$(grep -A 10 "environment:" "$COMPOSE_FILE" 2>/dev/null | grep "SECRET_KEY" | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs)
     
     # Создаем .env файл
+    prepare_secret_file "$ENV_FILE"
     cat > "$ENV_FILE" <<EOL
 ### NODE ###
 NODE_PORT=${node_port:-3000}
@@ -2469,6 +2649,7 @@ migrate_deprecated_ports() {
     # Create backup before modifying
     local backup_file="${env_file}.backup.$(date +%Y%m%d_%H%M%S)"
     cp "$env_file" "$backup_file"
+    chmod 600 "$backup_file"
     
     # Remove deprecated variables
     if [ "$has_supervisord_port" = true ]; then
@@ -2775,7 +2956,16 @@ audit_compose_file() {
     echo
     
     colorized_echo blue "   Your docker-compose.yml can be regenerated from the current template."
-    colorized_echo gray "   All settings (image, volumes, env_file) will be preserved."
+    colorized_echo gray "   Kept: image, container name, volumes and env_file (.env)."
+    colorized_echo yellow "   Anything else you added (ports, devices, logging, sysctls, extra"
+    colorized_echo yellow "   services, ...) is NOT carried over. A timestamped backup is made first."
+    local preview
+    if preview=$(mktemp) && render_compose_template "$compose_file" "$preview"; then
+        echo
+        colorized_echo blue "   Proposed changes:"
+        diff -u "$compose_file" "$preview" | sed 's/^/      /' || true
+    fi
+    rm -f "$preview"
     echo
     read -p "   Regenerate docker-compose.yml? [y/N]: " -r regen_choice
     
@@ -2789,12 +2979,12 @@ audit_compose_file() {
     return 0
 }
 
-# Regenerate docker-compose.yml preserving user settings (image, volumes, container name)
-regenerate_compose_file() {
-    local compose_file="$COMPOSE_FILE"
-    
-    colorized_echo blue "   📝 Regenerating docker-compose.yml..."
-    
+# Render the current template into $2, carrying over from $1 only the image,
+# container name and volumes (active and commented). Everything else in the
+# old file (ports, devices, logging, sysctls, extra services, ...) is dropped.
+render_compose_template() {
+    local compose_file="$1" out="$2"
+
     # Extract current image
     local current_image=$(grep -E "image:.*remnawave/node" "$compose_file" 2>/dev/null | awk '{print $NF}' | tr -d '"' | tr -d "'" | head -1)
     if [ -z "$current_image" ]; then
@@ -2846,13 +3036,8 @@ regenerate_compose_file() {
         fi
     done < "$compose_file"
     
-    # Create backup
-    local backup_file="${compose_file}.backup.$(date +%Y%m%d_%H%M%S)"
-    cp "$compose_file" "$backup_file"
-    colorized_echo green "   ✅ Backup: $backup_file"
-    
     # Generate new docker-compose.yml from current template
-    cat > "$compose_file" <<EOL
+    cat > "$out" <<EOL
 services:
   remnanode:
     container_name: $current_container
@@ -2873,22 +3058,22 @@ EOL
     # Re-add volumes section
     if [ ${#volumes[@]} -gt 0 ]; then
         # Has active volumes — write them, plus any commented ones
-        echo "    volumes:" >> "$compose_file"
+        echo "    volumes:" >> "$out"
         for vol in "${volumes[@]}"; do
-            echo "      - $vol" >> "$compose_file"
+            echo "      - $vol" >> "$out"
         done
         for vol in "${commented_volumes[@]}"; do
-            echo "      # - $vol" >> "$compose_file"
+            echo "      # - $vol" >> "$out"
         done
     elif [ ${#commented_volumes[@]} -gt 0 ]; then
         # Only commented volumes — preserve them
-        echo "    # volumes:" >> "$compose_file"
+        echo "    # volumes:" >> "$out"
         for vol in "${commented_volumes[@]}"; do
-            echo "    #   - $vol" >> "$compose_file"
+            echo "    #   - $vol" >> "$out"
         done
     elif [ "$has_volumes_section" = false ]; then
         # No volumes section at all — add default commented template
-        cat >> "$compose_file" <<EOL
+        cat >> "$out" <<EOL
     # volumes:
     #   - $XRAY_FILE:/usr/local/bin/xray
     #   - $GEOIP_FILE:/usr/local/share/xray/geoip.dat
@@ -2898,6 +3083,31 @@ EOL
 EOL
     fi
     
+    return 0
+}
+
+# Regenerate docker-compose.yml from the template (see render_compose_template
+# for what is kept), with a timestamped backup and validation + rollback.
+regenerate_compose_file() {
+    local compose_file="$COMPOSE_FILE"
+    local rendered
+
+    colorized_echo blue "   📝 Regenerating docker-compose.yml..."
+    rendered=$(mktemp) || return 1
+    if ! render_compose_template "$compose_file" "$rendered"; then
+        rm -f "$rendered"
+        return 1
+    fi
+
+    # Create backup
+    local backup_file
+    backup_file="${compose_file}.backup.$(date +%Y%m%d_%H%M%S)"
+    cp "$compose_file" "$backup_file"
+    colorized_echo green "   ✅ Backup: $backup_file"
+
+    cat "$rendered" > "$compose_file"
+    rm -f "$rendered"
+
     # Validate the regenerated file
     colorized_echo blue "   Validating regenerated docker-compose.yml..."
     if validate_compose_file "$compose_file"; then
@@ -3231,7 +3441,7 @@ update_command() {
         echo -e "\033[38;5;250m   RemnaNode: \033[38;5;15mv${node_version}\033[0m"
         echo -e "\033[38;5;250m   Image ID:  \033[38;5;8m${final_image_id:-N/A}\033[0m"
         echo -e "\033[38;5;250m   Created:   \033[38;5;15m${final_created:-N/A}\033[0m"
-        echo -e "\033[38;5;250m   Script:    \033[38;5;15mv$current_script_version\033[0m"
+        echo -e "\033[38;5;250m   Script:    \033[38;5;15mv$SCRIPT_VERSION\033[0m"
         
         if [ "$was_running" = true ]; then
             echo -e "\033[38;5;250m   Status:    \033[1;32mRunning\033[0m"
@@ -3250,7 +3460,7 @@ update_command() {
         echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 40))\033[0m"
         echo -e "\033[1;37m📊 Current Status:\033[0m"
         
-        echo -e "\033[38;5;250m   Script:    \033[38;5;15mv$current_script_version\033[0m"
+        echo -e "\033[38;5;250m   Script:    \033[38;5;15mv$SCRIPT_VERSION\033[0m"
         
         if is_remnanode_up; then
             echo -e "\033[38;5;250m   Container: \033[1;32mRunning ✅\033[0m"
@@ -3463,7 +3673,7 @@ get_xray_core() {
                 if [ -n "$current_version" ] && [ $count -lt $max_count ]; then
                     versions+=("$current_version")
                     prereleases+=("$is_prerelease")
-                    ((count++)) || true
+                    count=$((count + 1))
                 fi
                 current_version=""
             fi
@@ -3480,19 +3690,15 @@ get_xray_core() {
         return 0
     }
     
-    # Инициализация
-    local show_prereleases=false
-    
+    # Инициализация: show all releases, newest first — the same choice
+    # install_latest_xray_core makes. The newest node needs the newest Xray-core,
+    # which XTLS usually ships as a pre-release; the latest stable is too old.
+    # S still switches to stable releases only.
+    local show_prereleases=true
+
     # Первоначальная загрузка версий
-    if ! fetch_versions "$show_prereleases"; then
-        # Стабильных релизов может не оказаться в выборке GitHub (XTLS помечает
-        # pre-release почти все релизы). Не вылетаем, а откатываемся на показ
-        # всех релизов — иначе до меню с опцией A вообще не добраться.
-        echo -e "\033[38;5;8m   Falling back to all releases (incl. pre-releases)...\033[0m"
-        show_prereleases=true
-        fetch_versions "$show_prereleases" || exit 1
-    fi
-    
+    fetch_versions "$show_prereleases" || exit 1
+
     while true; do
         print_menu
         echo -n -e "\033[1;37m> \033[0m"
@@ -3506,7 +3712,8 @@ get_xray_core() {
             echo
             if [ "$selected_prerelease" = "true" ]; then
                 echo -e "\033[1;33m⚠️  Selected pre-release version: \033[1;37m$selected_version\033[0m"
-                echo -e "\033[38;5;8m   Pre-releases may contain bugs and are not recommended for production.\033[0m"
+                echo -e "\033[38;5;8m   XTLS ships most releases as pre-releases, and the current node needs a recent one.\033[0m"
+                echo -e "\033[38;5;8m   The previous binary is kept as xray.bak in case you need to roll back.\033[0m"
                 read -p "Are you sure you want to continue? (y/n): " -r confirm_prerelease
                 if [[ ! $confirm_prerelease =~ ^[Yy]$ ]]; then
                     echo -e "\033[1;31m❌ Installation cancelled.\033[0m"
@@ -3610,60 +3817,27 @@ get_xray_core() {
         echo -e "\033[1;32m✅ Packages installed successfully\033[0m"
     fi
     
-    mkdir -p "$DATA_DIR"
-    cd "$DATA_DIR"
-    
-    xray_filename="Xray-linux-$ARCH.zip"
-    xray_download_url="https://github.com/XTLS/Xray-core/releases/download/${selected_version}/${xray_filename}"
-    
-    # Скачивание с прогрессом
-    echo -e "\033[1;37m📥 Downloading Xray-core $selected_version...\033[0m"
-    echo -e "\033[38;5;8m   URL: $xray_download_url\033[0m"
-    
-    if wget "${xray_download_url}" -q --show-progress; then
-        echo -e "\033[1;32m✅ Download completed successfully\033[0m"
-    else
-        echo -e "\033[1;31m❌ Download failed!\033[0m"
+    # Download, verify and swap in one step; the live binary is only replaced
+    # by one that has passed the checksum and actually runs.
+    if ! install_xray_release "$selected_version"; then
+        echo -e "\033[1;31m❌ Xray-core $selected_version was not installed.\033[0m"
         echo -e "\033[38;5;8m   Please check your internet connection or try a different version.\033[0m"
         exit 1
     fi
-    
-    # Извлечение
-    echo -e "\033[1;37m📦 Extracting Xray-core...\033[0m"
-    if unzip -o "${xray_filename}" -d "$DATA_DIR" >/dev/null 2>&1; then
-        echo -e "\033[1;32m✅ Extraction completed successfully\033[0m"
-    else
-        echo -e "\033[1;31m❌ Extraction failed!\033[0m"
-        echo -e "\033[38;5;8m   The downloaded file may be corrupted.\033[0m"
-        exit 1
-    fi
-    
-    # Очистка и настройка прав
-    rm "${xray_filename}"
-    chmod +x "$XRAY_FILE"
-    
+
     # Финальное сообщение
     echo
     echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 60))\033[0m"
     echo -e "\033[1;37m🎉 Installation Complete!\033[0m"
-    
+
     # Информация об установке
     echo -e "\033[1;37m📋 Installation Details:\033[0m"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Version:" "$selected_version"
+    printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Running Version:" "${XRAY_INSTALLED_VERSION:-unknown}"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Architecture:" "$ARCH"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Install Path:" "$XRAY_FILE"
     printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "File Size:" "$(du -h "$XRAY_FILE" | cut -f1)"
     echo
-    
-    # Проверка версии
-    echo -e "\033[1;37m🔍 Verifying installation...\033[0m"
-    if installed_version=$("$XRAY_FILE" -version 2>/dev/null | head -n1 | awk '{print $2}'); then
-        echo -e "\033[1;32m✅ Xray-core is working correctly\033[0m"
-        printf "   \033[38;5;15m%-15s\033[0m \033[38;5;250m%s\033[0m\n" "Running Version:" "$installed_version"
-    else
-        echo -e "\033[1;31m⚠️  Installation completed but verification failed\033[0m"
-        echo -e "\033[38;5;8m   The binary may not be compatible with your system\033[0m"
-    fi
 }
 
 
@@ -4043,7 +4217,7 @@ restore_to_container_default() {
             if [ "$in_volumes" = true ]; then
                 # Check if this is a volume item
                 if [[ "$line" =~ ^${volume_item_indent}-[[:space:]] ]]; then
-                    ((volume_count++))
+                    volume_count=$((volume_count + 1))
                 # Check if we've exited the volumes section (found another service property or service)
                 elif [[ "$line" =~ ^${service_indent}[a-zA-Z_] ]] || [[ "$line" =~ ^[[:space:]]*[a-zA-Z_][a-zA-Z0-9_-]*:[[:space:]]*$ ]]; then
                     break
@@ -4181,6 +4355,7 @@ edit_command() {
 edit_env_command() {
     detect_os
     check_editor
+    secure_env_files
     
     local env_type=$(check_env_configuration)
     
@@ -4215,6 +4390,7 @@ edit_env_command() {
         
         if [[ $create_choice =~ ^[Yy]$ ]]; then
             colorized_echo blue "Creating .env file template..."
+            prepare_secret_file "$ENV_FILE"
             cat > "$ENV_FILE" <<EOL
 ### NODE ###
 NODE_PORT=3000
@@ -4287,6 +4463,7 @@ ports_command() {
     # Show connection info
     echo
     echo -e "\033[1;37m📋 Connection Info:\033[0m"
+    resolve_node_ip
     printf "   \033[38;5;15m%-22s\033[0m \033[38;5;117m%s:%s\033[0m\n" "Node Address:" "$NODE_IP" "${node_port:-3000}"
     
     echo
@@ -4650,6 +4827,7 @@ usage() {
         fi
         if [ -n "$node_port" ]; then
             echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 55))\033[0m"
+            resolve_node_ip
             echo -e "\033[1;37m🌐 Node Access:\033[0m \033[38;5;117m$NODE_IP:$node_port\033[0m"
         fi
     fi
@@ -4818,6 +4996,7 @@ main_menu() {
                 if [ -n "$node_port" ]; then
                     echo
                     echo -e "\033[1;37m🌐 Connection Information:\033[0m"
+                    resolve_node_ip
                     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;117m%s\033[0m\n" "IP Address:" "$NODE_IP"
                     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;117m%s\033[0m\n" "Port:" "$node_port"
                     printf "   \033[38;5;15m%-12s\033[0m \033[38;5;117m%s:%s\033[0m\n" "Full URL:" "$NODE_IP" "$node_port"
@@ -4962,17 +5141,33 @@ main_menu() {
     done
 }
 
+# `<command> --help`: commands with their own option help print it; everything
+# else is documented in the general usage screen.
+show_command_help() {
+    case "$1" in
+        up) up_command --help ;;
+        restart) restart_command --help ;;
+        logs) logs_command --help ;;
+        *) usage ;;
+    esac
+}
+
+if [ "$SHOW_COMMAND_HELP" = "true" ]; then
+    show_command_help "$COMMAND"
+    exit 0
+fi
+
 # Главная обработка команд
 case "${COMMAND:-menu}" in
     install) install_command ;;
     install-script) install_script_command ;;
     uninstall) uninstall_command ;;
     uninstall-script) uninstall_script_command ;;
-    up) up_command ;;
+    up) up_command "${COMMAND_ARGS[@]}" ;;
     down) down_command ;;
-    restart) restart_command ;;
+    restart) restart_command "${COMMAND_ARGS[@]}" ;;
     status) status_command ;;
-    logs) logs_command ;;
+    logs) logs_command "${COMMAND_ARGS[@]}" ;;
     xray-log-out) xray_log_out ;;
     xray-log-err) xray_log_err ;;
     update) update_command ;;
