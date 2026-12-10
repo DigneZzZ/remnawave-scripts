@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # WARP & Tor Network Setup Script
 # This script installs and manages Cloudflare WARP and Tor connections
-# VERSION=1.6.1
+# VERSION=1.6.2
 
 # NB: this is an interactive, status-returning menu script. We deliberately do
 # NOT use `set -e` (errexit): many functions return non-zero as a normal status
@@ -9,7 +9,7 @@
 # break the menu loop. We keep `set -E` (errtrace) so the ERR trap below can
 # surface genuinely unexpected failures for diagnostics without exiting.
 set -E
-SCRIPT_VERSION="1.6.1"
+SCRIPT_VERSION="1.6.2"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Error handler for debugging (diagnostic only — never exits)
@@ -46,6 +46,8 @@ fi
 
 # Parse arguments
 FORCE_MODE=false
+ASSUME_YES=false
+PURGE_MODE=false
 while [[ $# -gt 0 ]]; do  
     key="$1"  
     case $key in  
@@ -76,6 +78,16 @@ while [[ $# -gt 0 ]]; do
             TOR_DNS_PORT="${key#*=}"
             shift
         ;;
+        -y|--yes)
+            # Skip the confirmation prompt of remove-warp / remove-tor.
+            ASSUME_YES=true
+            shift
+        ;;
+        --purge)
+            # remove-tor: also delete /var/lib/tor (onion keys) and torrc backups.
+            PURGE_MODE=true
+            shift
+        ;;
         -h|--help)
             COMMAND="help"
             shift
@@ -99,12 +111,27 @@ WARP_XRAY_FILE="/etc/wireguard/warp-xray-outbound.json"
 WARP_SOCKOPT_FILE="/etc/wireguard/warp-sockopt-outbound.json"
 TOR_CONFIG_FILE="/etc/tor/torrc"
 WARP_SERVICE="wg-quick@warp"
+WGCF_BIN="/usr/local/bin/wgcf"
 # NOTE: there is deliberately no TOR_SERVICE constant. On Debian/Ubuntu
 # `tor.service` is a Type=oneshot multi-instance master (ExecStart=/bin/true)
 # and the real daemon lives in tor@default.service — a hard-coded "tor" made
 # `enable --now` and `is-active` report success with no daemon running at
 # all. Always resolve the unit to act on with tor_unit().
 LOG_FILE="/var/log/wtm.log"
+
+# Temporary-DNS state used while wgcf talks to Cloudflare. The backup name is
+# wtm-specific so a foreign or stale /etc/resolv.conf.backup is never trusted
+# (or clobbered) — it is always rewritten at setup and deleted after restore.
+RESOLV_CONF="/etc/resolv.conf"
+RESOLV_CONF_BACKUP="/etc/resolv.conf.wtm-backup"
+RESOLVED_DROPIN_DIR="/etc/systemd/resolved.conf.d"
+RESOLVED_TEMP_DROPIN="$RESOLVED_DROPIN_DIR/wtm-temp-dns.conf"
+WTM_TEMP_DNS_MODE=""   # "", "resolved" or "file" — what restore_dns must undo
+
+# Tor paths removed (or kept) by uninstall_tor.
+TOR_CONFIG_DIR="/etc/tor"
+TOR_DATA_DIR="/var/lib/tor"
+TOR_LOG_DIR="/var/log/tor"
 
 # Tor runtime paths. The drop-in neutralises systemd's start-rate limiter:
 # without it, five fast crashes put the unit in `failed` PERMANENTLY and
@@ -189,77 +216,103 @@ setup_colors() {
 
 # ===== PORT CHECKING =====
 
-# Print the listening socket line(s) for a port. Prefer ss (iproute2, almost
-# always present); fall back to netstat (net-tools) only if ss is missing.
+# Print the listening socket line(s) whose LOCAL port is exactly $1.
+# $2 = tcp (default) or udp. Tor's DNSPort is UDP-only, so checking it with
+# `ss -t` reported a healthy DNSPort as down and missed a busy one. Prefer ss
+# (iproute2, almost always present); fall back to netstat (net-tools). In the
+# `-l` output of both tools column 4 is the local address:port.
 port_listeners() {
-    local port=$1
+    local port=$1 proto=${2:-tcp} flags="-tlnp"
+    [ "$proto" = "udp" ] && flags="-ulnp"
     if command -v ss >/dev/null 2>&1; then
-        ss -tlnp 2>/dev/null | grep ":$port "
+        ss "$flags" 2>/dev/null
     else
-        netstat -tlnp 2>/dev/null | grep ":$port "
-    fi
+        netstat "$flags" 2>/dev/null
+    fi | awk -v p="$port" '{ a = $4; sub(/.*:/, "", a); if (a == p) print }'
+}
+
+# Filter port_listeners output down to the lines whose local ADDRESS (port and
+# %iface stripped, IPv6 brackets removed) is one of the space-separated $1.
+# Matching the whole address matters: a substring test for ":53 " also hit
+# systemd-resolved on 127.0.0.53:53, which never conflicts with 127.0.0.1:53.
+listeners_on_addrs() {
+    awk -v want=" $1 " '{
+        a = $4; sub(/:[^:]*$/, "", a); sub(/%.*/, "", a); gsub(/\[|\]/, "", a)
+        if (index(want, " " a " ")) print
+    }'
+}
+
+# Listeners that would make binding 127.0.0.1:$1/$2 fail: the same address or
+# a wildcard bind.
+port_conflicting_listeners() {
+    port_listeners "$1" "${2:-tcp}" | listeners_on_addrs "127.0.0.1 0.0.0.0 * :: ::ffff:127.0.0.1"
 }
 
 check_port_available() {
-    local port=$1
-    if [ -n "$(port_listeners "$port")" ]; then
+    if [ -n "$(port_conflicting_listeners "$1" "${2:-tcp}")" ]; then
         return 1  # Port is occupied
     fi
     return 0  # Port is free
 }
 
-# Is the listener on $1 tor itself? `ss -tlnp` prints users:(("tor",pid=...)),
-# `netstat -tlnp` prints "<pid>/tor". Without this a --force reinstall aborts
-# with "port not available" because the port is held by the very Tor we are
-# about to reconfigure.
+# Is the listener on $1 ($2 = tcp|udp) tor itself? `ss -lnp` prints
+# users:(("tor",pid=...)), `netstat -lnp` prints "<pid>/tor". Without this a
+# --force reinstall aborts with "port not available" because the port is held
+# by the very Tor we are about to reconfigure.
 port_listener_is_tor() {
     local out
-    out=$(port_listeners "$1") || out=""
+    out=$(port_conflicting_listeners "$1" "${2:-tcp}") || out=""
     [ -n "$out" ] || return 1
     printf '%s\n' "$out" | grep -qE '\("tor"|[0-9]+/tor([[:space:]]|$)'
 }
 
-# $@ = ports to check. With no arguments, checks the ports wtm is about to
-# WRITE (9050/9051 + any DNSPort), not whatever a stale torrc happens to say —
-# otherwise a reinstall could validate the old ports and then bind new ones.
+# $@ = ports to check, each "PORT" (tcp) or "PORT/udp". With no arguments,
+# checks the ports wtm is about to WRITE (9050/9051 TCP + any DNSPort, which
+# Tor serves over UDP), not whatever a stale torrc happens to say — otherwise
+# a reinstall could validate the old ports and then bind new ones.
 check_tor_ports() {
-    local p busy=0 ports
+    local spec p proto busy=0 ports
     if [ $# -gt 0 ]; then
         ports="$*"
     else
-        ports="9050 9051 $(tor_dns_port)"
+        ports="9050 9051 $(tor_dns_port)/udp"
     fi
 
-    for p in $ports; do
+    for spec in $ports; do
+        p=${spec%/*}
+        proto=tcp
+        [ "$spec" != "$p" ] && proto=${spec#*/}
         [ "$p" = "0" ] && continue
-        check_port_available "$p" && continue
+        check_port_available "$p" "$proto" && continue
 
-        if port_listener_is_tor "$p"; then
-            info "Port $p is held by the running Tor instance — will be reused"
+        if port_listener_is_tor "$p" "$proto"; then
+            info "Port $p/$proto is held by the running Tor instance — will be reused"
             continue
         fi
 
-        warn "Port $p is already in use by another process"
-        echo -e "\033[38;5;244m   Process using port $p:\033[0m"
-        port_listeners "$p" | sed 's/^/   /'
+        warn "Port $p/$proto is already in use by another process"
+        echo -e "\033[38;5;244m   Process using port $p/$proto:\033[0m"
+        port_conflicting_listeners "$p" "$proto" | sed 's/^/   /'
         busy=1
     done
 
     return $busy
 }
 
-# Функция для проверки доступности порта (для отображения в меню)
+# Is something listening on $2:$1 ($2 defaults to 127.0.0.1, $3 = tcp|udp)?
+# A wildcard bind counts, since it is reachable on $2 too.
 check_port_listening() {
     local port=$1
     local host=${2:-127.0.0.1}
+    local proto=${3:-tcp}
 
-    # Проверяем через ss (предпочтительно) или netstat
-    if port_listeners "$port" | grep -q "${host}:${port} "; then
+    if [ -n "$(port_listeners "$port" "$proto" | listeners_on_addrs "$host 0.0.0.0 * ::")" ]; then
         return 0  # Порт слушается
     fi
 
-    # Fallback: пробуем через bash TCP redirect (если доступно)
-    if timeout 1 bash -c "echo >/dev/tcp/${host}/${port}" 2>/dev/null; then
+    # Fallback for TCP only: a bash /dev/tcp connect (UDP has no handshake,
+    # so a "connect" there proves nothing).
+    if [ "$proto" = "tcp" ] && timeout 1 bash -c "echo >/dev/tcp/${host}/${port}" 2>/dev/null; then
         return 0
     fi
 
@@ -305,6 +358,23 @@ check_root() {
 error_exit() {
     error "$1"
     exit 1
+}
+
+# Ask before a destructive action. -y/--yes (ASSUME_YES) skips the question;
+# with no terminal to ask on, refuse rather than guess.
+confirm_action() {
+    local prompt="$1" reply
+    [ "${ASSUME_YES:-false}" = "true" ] && return 0
+    if [ ! -t 0 ]; then
+        error "Refusing to continue without confirmation (no terminal) — re-run with --yes"
+        return 1
+    fi
+    read -r -p "$(echo -e "\033[1;33m${prompt} [y/N]:\033[0m ")" reply
+    case "$reply" in
+        [Yy]|[Yy][Ee][Ss]) return 0 ;;
+    esac
+    echo "Cancelled"
+    return 1
 }
 
 log_action() {
@@ -375,8 +445,9 @@ Xray:
     xray-examples         Show Xray config examples
 
 Uninstallation:
-    remove-warp           Uninstall WARP
-    remove-tor            Uninstall Tor
+    remove-warp           Uninstall WARP (asks first; --yes to skip)
+    remove-tor            Uninstall Tor, keeping /var/lib/tor and torrc backups
+    remove-tor --purge    Uninstall Tor and delete /var/lib/tor, /etc/tor
 
 Script Management:
     install-script        Install wtm globally
@@ -389,6 +460,8 @@ Options:
     --force, -f           Force operation
     --license <KEY>       WARP+ license key (with install-warp)
     --dns-port <N>        Tor DNSPort (with install-tor); inherited on reinstall
+    --yes, -y             Do not ask for confirmation (remove-warp / remove-tor)
+    --purge               With remove-tor: also delete Tor data and torrc backups
     --help, -h            Show this help
     --version, -v         Show version
 
@@ -672,40 +745,94 @@ install_package() {
 
 # ===== DNS MANAGEMENT =====
 
+# Does the host have an IPv4 default route? On an IPv6-only host the old
+# temporary resolvers (1.1.1.1 / 8.8.8.8) were unreachable — DNS was dead for
+# the whole install.
+host_has_ipv4_route() {
+    ip -4 route show default 2>/dev/null | grep -q .
+}
+
+# Public resolvers in the order the host can actually reach them. glibc reads
+# at most 3 nameserver lines, so the first three must be usable.
+temporary_dns_servers() {
+    if host_has_ipv4_route; then
+        echo "1.1.1.1 8.8.8.8 2606:4700:4700::1111 2001:4860:4860::8888"
+    else
+        echo "2606:4700:4700::1111 2001:4860:4860::8888 1.1.1.1 8.8.8.8"
+    fi
+}
+
+# Always take a FRESH, wtm-owned backup. The old code kept whatever
+# /etc/resolv.conf.backup already existed — possibly another tool's file or a
+# stale copy from an interrupted run — and later restored it.
 backup_dns() {
-    if [ -f /etc/resolv.conf ] && [ ! -f /etc/resolv.conf.backup ]; then
-        cp /etc/resolv.conf /etc/resolv.conf.backup
+    rm -f "$RESOLV_CONF_BACKUP"
+    if [ -f "$RESOLV_CONF" ]; then
+        cp "$RESOLV_CONF" "$RESOLV_CONF_BACKUP"
         ok "DNS configuration backed up"
     fi
 }
 
 setup_temporary_dns() {
     info "Setting up temporary DNS for installation..."
-    backup_dns
-    
+    local servers
+    servers=$(temporary_dns_servers)
+
     # Check if systemd-resolved is active
     if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
         warn "systemd-resolved is active - configuring through systemd"
-        mkdir -p /etc/systemd/resolved.conf.d
-        echo -e "[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=1.0.0.1 8.8.4.4" > /etc/systemd/resolved.conf.d/temp-dns.conf
+        mkdir -p "$RESOLVED_DROPIN_DIR"
+        printf '[Resolve]\nDNS=%s\n' "$servers" > "$RESOLVED_TEMP_DROPIN"
+        WTM_TEMP_DNS_MODE="resolved"
         systemctl restart systemd-resolved
     else
-        echo -e "nameserver 1.1.1.1\nnameserver 8.8.8.8" > /etc/resolv.conf
+        backup_dns
+        WTM_TEMP_DNS_MODE="file"
+        # shellcheck disable=SC2086 # word-split the server list on purpose
+        printf 'nameserver %s\n' $servers | head -n 3 > "$RESOLV_CONF"
     fi
     ok "Temporary DNS configured"
 }
 
+# Undo setup_temporary_dns. Idempotent: it only acts while a temporary DNS is
+# in effect, so the EXIT/INT/TERM trap and the normal path can both call it.
 restore_dns() {
-    info "Restoring original DNS configuration..."
-    
-    if [ -f /etc/systemd/resolved.conf.d/temp-dns.conf ]; then
-        rm -f /etc/systemd/resolved.conf.d/temp-dns.conf
-        systemctl restart systemd-resolved
-    elif [ -f /etc/resolv.conf.backup ]; then
-        cp /etc/resolv.conf.backup /etc/resolv.conf
-        rm -f /etc/resolv.conf.backup
-    fi
+    case "$WTM_TEMP_DNS_MODE" in
+        resolved)
+            info "Restoring original DNS configuration..."
+            rm -f "$RESOLVED_TEMP_DROPIN"
+            systemctl restart systemd-resolved
+            ;;
+        file)
+            info "Restoring original DNS configuration..."
+            if [ -f "$RESOLV_CONF_BACKUP" ]; then
+                cp "$RESOLV_CONF_BACKUP" "$RESOLV_CONF"
+            else
+                # There was no resolv.conf to begin with; the temporary one is
+                # better than none, so leave it rather than delete DNS outright.
+                warn "No original $RESOLV_CONF to restore — keeping the temporary resolvers"
+            fi
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+    rm -f "$RESOLV_CONF_BACKUP"
+    WTM_TEMP_DNS_MODE=""
     ok "DNS configuration restored"
+}
+
+# Restore DNS however install_warp ends: every error_exit path, Ctrl-C or a
+# kill. Without it an early failure (GitHub API down, bad wgcf download) left
+# the host on the temporary resolvers — or with no DNS at all on IPv6-only.
+arm_dns_restore_trap() {
+    trap 'restore_dns' EXIT
+    trap 'restore_dns; trap - EXIT; exit 130' INT
+    trap 'restore_dns; trap - EXIT; exit 143' TERM
+}
+
+disarm_dns_restore_trap() {
+    trap - EXIT INT TERM
 }
 
 # ===== WARP FUNCTIONS =====
@@ -750,6 +877,9 @@ install_warp() {
             ;;
     esac
 
+    # Whatever happens from here on (error_exit, Ctrl-C, kill), put the host's
+    # DNS back. Disarmed again once the install has restored it itself.
+    arm_dns_restore_trap
     setup_temporary_dns
 
     # Create temp work directory up-front; download wgcf INTO it (not CWD).
@@ -784,7 +914,7 @@ install_warp() {
         rm -rf "$WGCF_TEMP_DIR"
         error_exit "Downloaded wgcf binary is not executable on this platform"
     fi
-    install -m 755 "$WGCF_BINARY" /usr/local/bin/wgcf
+    install -m 755 "$WGCF_BINARY" "$WGCF_BIN"
     ok "wgcf $WGCF_VERSION installed"
 
     # Register with Cloudflare WARP. Modern wgcf gates the Terms of Service
@@ -805,7 +935,6 @@ install_warp() {
     if [ "$reg_ok" != true ]; then
         error "Failed to register with Cloudflare WARP after 3 attempts"
         [ -s "$reg_log" ] && tail -n 5 "$reg_log" | sed 's/^/   /'
-        restore_dns
         rm -rf "$WGCF_TEMP_DIR"
         error_exit "WARP registration failed (Cloudflare API may be temporarily unavailable)"
     fi
@@ -817,8 +946,7 @@ install_warp() {
     if [ -n "${WARP_LICENSE_KEY:-}" ]; then
         info "Applying WARP+ license..."
         warp_validate_license "$WARP_LICENSE_KEY" || warn "License key has an unusual format — trying anyway"
-        warp_set_license "$WGCF_TEMP_DIR/wgcf-account.toml" "$WARP_LICENSE_KEY"
-        if warp_wgcf_update "$WGCF_TEMP_DIR/wgcf-account.toml"; then
+        if warp_apply_license "$WGCF_TEMP_DIR/wgcf-account.toml" "$WARP_LICENSE_KEY"; then
             ok "WARP+ license applied"
         else
             warn "WARP+ upgrade failed — continuing with the free account"
@@ -826,7 +954,6 @@ install_warp() {
     fi
 
     if ! ( cd "$WGCF_TEMP_DIR" && wgcf generate ) >/dev/null 2>&1; then
-        restore_dns
         rm -rf "$WGCF_TEMP_DIR"
         error_exit "Failed to generate WARP configuration"
     fi
@@ -835,33 +962,30 @@ install_warp() {
     info "Configuring WARP..."
     local WGCF_PROFILE="$WGCF_TEMP_DIR/wgcf-profile.conf"
     if [ ! -f "$WGCF_PROFILE" ]; then
-        restore_dns
         rm -rf "$WGCF_TEMP_DIR"
         error_exit "WARP configuration file not found"
     fi
 
+    # Adapt the profile for wg-quick BEFORE anything on disk is replaced, so
+    # an abort here leaves an existing install untouched. Table = off is what
+    # keeps wg-quick from making WARP the default route (and cutting SSH):
+    # never install a profile that does not carry it.
+    if ! warp_prepare_profile "$WGCF_PROFILE"; then
+        rm -rf "$WGCF_TEMP_DIR"
+        error_exit "Generated WARP profile has no 'Table = off' under [Interface] — refusing to install it"
+    fi
+
     # Persist the account record first — generate_warp_xray_outbound reads it to
     # derive the PoP-specific `reserved` value from the registration's client_id.
-    mkdir -p /etc/wireguard
+    mkdir -p "$(dirname "$WARP_CONFIG_FILE")"
     if [ -f "$WGCF_TEMP_DIR/wgcf-account.toml" ]; then
-        cp "$WGCF_TEMP_DIR/wgcf-account.toml" "$WARP_ACCOUNT_FILE"
-        chmod 600 "$WARP_ACCOUNT_FILE"
+        install -m 600 "$WGCF_TEMP_DIR/wgcf-account.toml" "$WARP_ACCOUNT_FILE"
     fi
 
     # Emit ready-to-paste Xray outbound snippets from the fresh credentials
     # BEFORE we strip/edit the profile for wg-quick.
     generate_warp_xray_outbound "$WGCF_PROFILE" "$WGCF_TEMP_DIR/wgcf-account.toml"
     generate_warp_sockopt_outbound
-
-    # Adapt the profile for wg-quick (the host-interface install path):
-    # drop DNS (we manage it), disable routing table, keep the tunnel alive.
-    sed -i '/^DNS =/d' "$WGCF_PROFILE"
-    if ! grep -q "Table = off" "$WGCF_PROFILE"; then
-        sed -i '/^MTU =/a Table = off' "$WGCF_PROFILE"
-    fi
-    if ! grep -q "PersistentKeepalive = 25" "$WGCF_PROFILE"; then
-        sed -i '/^Endpoint =/a PersistentKeepalive = 25' "$WGCF_PROFILE"
-    fi
 
     # Handle IPv6: wgcf emits a single combined "Address = <v4>/32, <v6>/128"
     # line. Strip only the IPv6 token, never the whole line (which holds v4 too).
@@ -878,8 +1002,12 @@ install_warp() {
 
     rm -rf "$WGCF_TEMP_DIR"
 
-    # Enable and start service
-    if systemctl enable --now "$WARP_SERVICE" >/dev/null 2>&1; then
+    # Enable and (re)start the service. `enable --now` is a no-op on a unit
+    # that is already active, so a --force reinstall kept the OLD device's
+    # key running while the files on disk described the new one — restart.
+    systemctl enable "$WARP_SERVICE" >/dev/null 2>&1 || \
+        warn "Could not enable $WARP_SERVICE for boot"
+    if systemctl restart "$WARP_SERVICE" >/dev/null 2>&1; then
         ok "WARP service started ($WARP_SERVICE)"
     else
         warn "WARP service failed to start — check: journalctl -u $WARP_SERVICE"
@@ -890,6 +1018,7 @@ install_warp() {
     install_warp_watchdog
 
     restore_dns
+    disarm_dns_restore_trap
 
     # Verify connection
     sleep 3
@@ -913,6 +1042,37 @@ install_warp() {
     echo -e "\033[38;5;244m   See 'XRay Configuration' menu for details.\033[0m"
 }
 
+# Adapt a wgcf profile for wg-quick@warp (the host-interface install path):
+#  - drop DNS: wg-quick would hand it to resolvconf and take over host DNS;
+#  - Table = off, right under [Interface]: without it wg-quick installs
+#    AllowedIPs 0.0.0.0/0 as the DEFAULT ROUTE and cuts SSH. The old code
+#    only inserted it after an `MTU =` line and never checked the result;
+#  - loose rp_filter on the interface: with Table = off there is no route back
+#    through `warp`, so strict rp_filter (the EL default) drops the replies.
+#    `|| true` so a read-only /proc/sys can never fail the PostUp;
+#  - keepalive so NAT state survives idle periods.
+# awk rather than `sed -i …a`: portable, and one pass. Returns 1 unless the
+# result carries exactly one `Table = off`, inside [Interface].
+warp_prepare_profile() {
+    local profile="$1"
+    [ -f "$profile" ] || return 1
+    awk '
+        /^[ \t]*(DNS|Table|PersistentKeepalive)[ \t]*=/ { next }
+        /^[ \t]*PostUp[ \t]*=.*rp_filter/ { next }
+        { print }
+        /^\[Interface\]/ {
+            print "Table = off"
+            print "PostUp = sysctl -q -w net.ipv4.conf.%i.rp_filter=2 || true"
+        }
+        /^Endpoint[ \t]*=/ { print "PersistentKeepalive = 25" }
+    ' "$profile" > "$profile.wtm-tmp" || { rm -f "$profile.wtm-tmp"; return 1; }
+    cat "$profile.wtm-tmp" > "$profile"
+    rm -f "$profile.wtm-tmp"
+    [ "$(grep -c '^Table = off$' "$profile")" = "1" ] || return 1
+    awk '/^\[/ { sec = $0 } /^Table = off$/ && sec == "[Interface]" { found = 1 }
+         END { exit !found }' "$profile"
+}
+
 # Derive the account-specific WARP `reserved` triplet so that specific
 # Cloudflare PoPs (not just the generic anycast endpoint) accept the handshake.
 # The 3 bytes are the base64-decoded `client_id` of the registration. wgcf's
@@ -932,10 +1092,13 @@ compute_warp_reserved() {
     [ -n "$device_id" ] && [ -n "$access_token" ] || { echo "$fallback"; return; }
 
     local resp client_id
-    resp=$(curl -fsS --max-time 10 \
+    # The bearer token goes to curl through a config on stdin, never argv —
+    # command lines are world-readable via /proc and `ps`.
+    case "$access_token" in *[!A-Za-z0-9._~+/=-]*) echo "$fallback"; return;; esac
+    resp=$(printf 'header = "Authorization: Bearer %s"\n' "$access_token" | \
+        curl -fsS --max-time 10 --config - \
         -H 'User-Agent: okhttp/3.12.1' \
         -H 'CF-Client-Version: a-6.10-2158' \
-        -H "Authorization: Bearer $access_token" \
         "https://api.cloudflareclient.com/v0a2158/reg/$device_id" 2>/dev/null) || {
         echo "$fallback"; return; }
 
@@ -986,6 +1149,10 @@ generate_warp_xray_outbound() {
     # /proc/sys that write fails FATALLY (no runtime fallback to userspace),
     # taking the whole outbound down. Userspace works everywhere; on a bare
     # host you may flip it to false for kernel-TUN performance.
+    # The snippet holds the private key: create it 0600 from the first byte.
+    local old_umask
+    old_umask=$(umask)
+    umask 077
     cat > "$WARP_XRAY_FILE" <<EOF
 {
   "tag": "warp",
@@ -1006,6 +1173,7 @@ generate_warp_xray_outbound() {
   }
 }
 EOF
+    umask "$old_umask"
     chmod 600 "$WARP_XRAY_FILE"
 }
 
@@ -1018,12 +1186,17 @@ generate_warp_sockopt_outbound() {
     # Tag "warp" on purpose — same as the native variant, so every routing
     # example (outboundTag: "warp") works with either variant unchanged.
     # The two snippets are alternatives, never pasted together.
-    cat > "$WARP_SOCKOPT_FILE" <<'EOF'
+    # When IPv6 is unavailable the install strips the v6 address from the
+    # warp interface, so "UseIP" would hand Xray AAAA answers it cannot route
+    # through it — resolve to IPv4 only in that case.
+    local strategy="UseIP"
+    check_ipv6_support || strategy="UseIPv4"
+    cat > "$WARP_SOCKOPT_FILE" <<EOF
 {
   "tag": "warp",
   "protocol": "freedom",
   "settings": {
-    "domainStrategy": "UseIP"
+    "domainStrategy": "$strategy"
   },
   "streamSettings": {
     "sockopt": {
@@ -1192,14 +1365,44 @@ warp_validate_license() {
 }
 
 # Set (or replace) license_key in a wgcf account.toml.
+# The key is never spliced into a sed program (a `|`, `&` or `\` in it broke
+# the replacement) — awk reads it from the environment. Characters that cannot
+# live inside a TOML literal string are refused outright. Written in place
+# (cat >) so the file keeps its 0600 mode.
 warp_set_license() {
     local account="$1" key="$2"
     [ -f "$account" ] || return 1
-    if grep -qE '^[[:space:]]*license_key' "$account"; then
-        sed -i -E "s|^[[:space:]]*license_key[[:space:]]*=.*|license_key = '${key}'|" "$account"
-    else
-        printf "license_key = '%s'\n" "$key" >> "$account"
+    case "$key" in
+        ''|*[!A-Za-z0-9_-]*)
+            error "License key contains characters that are not allowed (only letters, digits and '-')"
+            return 1
+            ;;
+    esac
+    # umask 077: the temp copy holds the private key too.
+    ( umask 077 && WTM_LICENSE_KEY="$key" awk '
+        /^[ \t]*license_key[ \t]*=/ { if (!done) print "license_key = \047" ENVIRON["WTM_LICENSE_KEY"] "\047"; done = 1; next }
+        { print }
+        END { if (!done) print "license_key = \047" ENVIRON["WTM_LICENSE_KEY"] "\047" }
+    ' "$account" > "$account.wtm-tmp" ) || { rm -f "$account.wtm-tmp"; return 1; }
+    cat "$account.wtm-tmp" > "$account"
+    rm -f "$account.wtm-tmp"
+}
+
+# Write the key into $1 and push it to Cloudflare. If the push fails the
+# account record is put back exactly as it was — otherwise it claimed a
+# license the device never got.
+warp_apply_license() {
+    local account="$1" key="$2" backup
+    [ -f "$account" ] || return 1
+    backup="$account.wtm-prev"
+    ( umask 077 && cp -p "$account" "$backup" ) || return 1
+    if warp_set_license "$account" "$key" && warp_wgcf_update "$account"; then
+        rm -f "$backup"
+        return 0
     fi
+    cat "$backup" > "$account"
+    rm -f "$backup"
+    return 1
 }
 
 # Push the account (incl. a changed license_key) to Cloudflare. Same transient
@@ -1226,16 +1429,28 @@ warp_account_status() {
     local account="${1:-$WARP_ACCOUNT_FILE}"
     [ -f "$account" ] || { echo "unknown"; return; }
     command -v wgcf >/dev/null 2>&1 || { echo "unknown"; return; }
-    local out
-    out=$(timeout 8 wgcf status --config "$account" 2>/dev/null) || { echo "unknown"; return; }
+    # 2>&1: wgcf prints its status table through its logger, which may go to
+    # stderr — dropping stderr left nothing to parse.
+    local out type
+    out=$(timeout 8 wgcf status --config "$account" 2>&1) || { echo "unknown"; return; }
     [ -n "$out" ] || { echo "unknown"; return; }
-    if printf '%s' "$out" | grep -qiE 'unlimited|warp\+'; then
-        echo "WARP+"
-    elif printf '%s' "$out" | grep -qiE 'limited|free'; then
-        echo "Free"
-    else
-        echo "unknown"
-    fi
+    # Read the value of the "Account type" field exactly ("| Account type | limited |"
+    # or "Account type: limited"). The old substring match counted `limited`
+    # — a WARP+ account with a data quota — as Free.
+    type=$(printf '%s\n' "$out" | awk '{
+        l = tolower($0)
+        if (l ~ /account[ _]?type/) {
+            sub(/.*account[ _]?type[^a-z0-9]*/, "", l)
+            split(l, f, /[^a-z0-9+_-]+/)
+            print f[1]
+            exit
+        }
+    }')
+    case "$type" in
+        free)                                  echo "Free" ;;
+        limited|unlimited|team|plus|premium)   echo "WARP+" ;;
+        *)                                     echo "unknown" ;;
+    esac
 }
 
 # `wtm warp-plus <KEY>` — upgrade an already-installed WARP to WARP+ in place.
@@ -1262,10 +1477,10 @@ apply_warp_plus() {
     warp_validate_license "$key" || warn "License key has an unusual format — trying anyway"
 
     step "Applying WARP+ license to existing device..."
-    warp_set_license "$WARP_ACCOUNT_FILE" "$key"
     chmod 600 "$WARP_ACCOUNT_FILE"
 
-    if ! warp_wgcf_update "$WARP_ACCOUNT_FILE"; then
+    # Rolls the account record back if Cloudflare does not take the key.
+    if ! warp_apply_license "$WARP_ACCOUNT_FILE" "$key"; then
         error "Failed to apply WARP+ license (Cloudflare API error or key rejected)"
         warn "The key may be exhausted (device limit reached) or no longer valid for wgcf devices."
         return 1
@@ -1304,8 +1519,9 @@ check_ipv6_support() {
 }
 
 verify_warp_connection() {
-    # WARP+ accounts report warp=plus, free accounts warp=on
-    curl -s --max-time 10 --interface warp https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -qE 'warp=(on|plus)'
+    # WARP+ accounts report warp=plus, free accounts warp=on.
+    # $1 = max seconds (default 10); menu redraws pass a shorter budget.
+    curl -s --connect-timeout 3 --max-time "${1:-10}" --interface warp https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -qE 'warp=(on|plus)'
 }
 
 uninstall_warp() {
@@ -1328,8 +1544,8 @@ uninstall_warp() {
           "$WARP_SOCKOPT_FILE" "$WARP_WATCHDOG_LOG"
 
     # Remove wgcf binary
-    if [ -f /usr/local/bin/wgcf ]; then
-        rm -f /usr/local/bin/wgcf
+    if [ -f "$WGCF_BIN" ]; then
+        rm -f "$WGCF_BIN"
     fi
 
     ok "WARP uninstalled successfully"
@@ -1740,6 +1956,14 @@ install_tor() {
         return 1
     fi
 
+    # On the Enterprise Linux family tor lives in EPEL (Fedora ships it).
+    case $OS in
+        centos|rhel|rocky|almalinux)
+            if ! rpm -q epel-release >/dev/null 2>&1; then
+                install_package epel-release
+            fi
+            ;;
+    esac
     install_package tor
     # The package decides which unit actually runs the daemon — re-resolve.
     tor_unit_reset
@@ -1769,7 +1993,8 @@ install_tor() {
         TOR_CONTROL_PASSWORD=$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 16)
         TOR_HASHED_PASSWORD=$(tor --hash-password "$TOR_CONTROL_PASSWORD" 2>/dev/null | grep "^16:")
         if [ -n "$TOR_HASHED_PASSWORD" ]; then
-            echo "$TOR_CONTROL_PASSWORD" > /etc/tor/.control_password
+            # umask 077: never world-readable, not even between write and chmod.
+            ( umask 077 && printf '%s\n' "$TOR_CONTROL_PASSWORD" > /etc/tor/.control_password )
             chmod 600 /etc/tor/.control_password
             chown debian-tor:debian-tor /etc/tor/.control_password 2>/dev/null || \
                 chown tor:tor /etc/tor/.control_password 2>/dev/null || true
@@ -2179,10 +2404,15 @@ uninstall_tor() {
     systemctl daemon-reload >/dev/null 2>&1
     tor_unit_reset
 
-    # Remove package
+    # Remove package. Only --purge purges: dpkg's purge also deletes the
+    # package's state, which is what a plain uninstall must keep.
     case $OS in
         ubuntu|debian)
-            apt remove --purge -y tor >/dev/null 2>&1
+            if [ "${PURGE_MODE:-false}" = "true" ]; then
+                apt remove --purge -y tor >/dev/null 2>&1
+            else
+                apt remove -y tor >/dev/null 2>&1
+            fi
             ;;
         centos|rhel|rocky|almalinux|fedora)
             yum remove -y tor >/dev/null 2>&1 || dnf remove -y tor >/dev/null 2>&1
@@ -2192,8 +2422,23 @@ uninstall_tor() {
             ;;
     esac
 
-    # Remove configuration, data and wtm's own Tor state
-    rm -rf /etc/tor /var/lib/tor /var/log/tor
+    if [ "${PURGE_MODE:-false}" = "true" ]; then
+        rm -rf "$TOR_CONFIG_DIR" "$TOR_DATA_DIR" "$TOR_LOG_DIR"
+        info "Purged $TOR_CONFIG_DIR, $TOR_DATA_DIR and $TOR_LOG_DIR"
+    else
+        # Keep what cannot be regenerated: the torrc backups and the data
+        # directory (onion service keys live there). The old unconditional
+        # `rm -rf /etc/tor /var/lib/tor` destroyed both. The live torrc is
+        # moved aside as one more backup, so status reads "not installed".
+        if [ -f "$TOR_CONFIG_FILE" ]; then
+            local kept
+            kept="$TOR_CONFIG_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+            mv "$TOR_CONFIG_FILE" "$kept" 2>/dev/null && info "Last torrc kept as $kept"
+        fi
+        rm -f "$TOR_CONFIG_DIR/.control_password"
+        rm -rf "$TOR_LOG_DIR"
+        info "Kept $TOR_DATA_DIR and torrc backups — delete them with: $(basename "$0") remove-tor --purge"
+    fi
     rm -f "$TOR_WATCHDOG_LOG" "$TOR_CIRCUIT_CACHE" "$TOR_CIRCUIT_CACHE.lock" \
           "$TOR_CIRCUIT_CACHE.tmp"
 
@@ -2302,31 +2547,32 @@ get_service_memory() {
     echo "N/A"
 }
 
+# running       — interface up and Cloudflare confirms traffic goes through WARP
+# degraded      — interface up / unit active, but the trace probe fails
+#                 (Start is a no-op here; restart or look at the handshake)
+# installed     — configured, interface down (cleanly stopped)
+# not_installed
+# The probe gets a short budget: this runs on every menu redraw.
 check_warp_status() {
     if [ -f "$WARP_CONFIG_FILE" ]; then
+        local up=false
         # Проверяем состояние WireGuard интерфейса
         if ip link show warp >/dev/null 2>&1; then
-            local warp_state=$(ip link show warp | grep -o "state [A-Z]*" | cut -d' ' -f2)
+            local warp_state
+            warp_state=$(ip link show warp | grep -o "state [A-Z]*" | cut -d' ' -f2)
             if [ "$warp_state" = "UP" ] || [ "$warp_state" = "UNKNOWN" ]; then
-                if verify_warp_connection; then
-                    echo "running"
-                else
-                    echo "installed"
-                fi
-            else
-                echo "installed"
+                up=true
             fi
+        # Fallback: проверяем через systemctl
+        elif systemctl is-active --quiet "$WARP_SERVICE" 2>/dev/null; then
+            up=true
+        fi
+        if [ "$up" != true ]; then
+            echo "installed"
+        elif verify_warp_connection 5; then
+            echo "running"
         else
-            # Fallback: проверяем через systemctl
-            if systemctl is-active --quiet "$WARP_SERVICE" 2>/dev/null; then
-                if verify_warp_connection; then
-                    echo "running"
-                else
-                    echo "installed"
-                fi
-            else
-                echo "installed"
-            fi
+            echo "degraded"
         fi
     else
         echo "not_installed"
@@ -2405,6 +2651,13 @@ show_status() {
             warp_acct=$(warp_account_status)
             [ "$warp_acct" != "unknown" ] && echo -e "\033[38;5;250m   Account: $warp_acct\033[0m"
             ;;
+        "degraded")
+            error "Interface is up, but traffic does not reach Cloudflare through it"
+            if command -v wg >/dev/null 2>&1; then
+                wg show warp 2>/dev/null | grep -E "(endpoint|latest handshake|transfer)" | sed 's/^/   /' || true
+            fi
+            echo -e "\033[38;5;244m   Try: $(basename "$0") restart-warp   Diagnose: $(basename "$0") test\033[0m"
+            ;;
         "installed")
             warn "Installed but not running"
             ;;
@@ -2413,7 +2666,7 @@ show_status() {
             ;;
     esac
     echo
-    
+
     # Tor Status
     local tor_status=$(check_tor_status)
     local tor_memory=""
@@ -2526,6 +2779,14 @@ control_service() {
         systemctl reset-failed "$service_name" >/dev/null 2>&1 || true
     fi
     
+    # `start` on an already-active wg-quick@warp is a silent no-op — which is
+    # exactly the degraded case (interface up, no traffic). Restart instead.
+    if [ "$service_type" = "warp" ] && [ "$action" = "start" ] && \
+       systemctl is-active --quiet "$service_name" 2>/dev/null && ! verify_warp_connection 5; then
+        info "WARP is already up but not passing traffic — restarting it instead"
+        action="restart"
+    fi
+
     local past
     case $action in
         start)   past="started" ;;
@@ -2759,7 +3020,7 @@ status_color() {
     case "$1" in
         running)   echo "\033[1;32m" ;;
         installed) echo "\033[1;33m" ;;
-        broken)    echo "\033[1;31m" ;;
+        broken|degraded) echo "\033[1;31m" ;;
         *)         echo "\033[38;5;244m" ;;
     esac
 }
@@ -2797,6 +3058,17 @@ render_warp_status_block() {
             fi
             echo -e "\033[38;5;244m   Use WARP menu to start service\033[0m"
             ;;
+        degraded)
+            echo -e "${color}❌ DEGRADED — interface up, no traffic through WARP\033[0m"
+            local hs
+            hs=$(wg show warp latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+            if [ -z "$hs" ] || [ "$hs" = "0" ]; then
+                printf "   \033[38;5;15m%-12s\033[0m \033[1;31m❌ none\033[0m\n" "Handshake:"
+            else
+                printf "   \033[38;5;15m%-12s\033[0m \033[38;5;250m%ss ago\033[0m\n" "Handshake:" "$(( $(date +%s) - hs ))"
+            fi
+            echo -e "\033[38;5;244m   Restart WARP (menu 4) or run: $(basename "$0") test\033[0m"
+            ;;
         not_installed)
             echo -e "${color}📦 NOT INSTALLED\033[0m"
             echo -e "\033[38;5;244m   Cloudflare WARP is not installed\033[0m"
@@ -2827,7 +3099,7 @@ render_tor_status_block() {
                 printf "   \033[38;5;15m%-12s\033[0m \033[1;31m❌ Not accessible\033[0m\n" "Control:"
             fi
             if [ "$dns" != "0" ]; then
-                if check_port_listening "$dns"; then
+                if check_port_listening "$dns" 127.0.0.1 udp; then
                     printf "   \033[38;5;15m%-12s\033[0m \033[1;32m✅ 127.0.0.1:%s\033[0m\n" "DNS:" "$dns"
                 else
                     printf "   \033[38;5;15m%-12s\033[0m \033[1;31m❌ Configured but not listening\033[0m\n" "DNS:"
@@ -2985,6 +3257,9 @@ show_warp_menu() {
         "installed")
             echo -e "\033[1;34m💡 Tip: Start WARP (2) to enable the VPN connection\033[0m"
             ;;
+        "degraded")
+            echo -e "\033[1;31m💡 Tip: WARP is up but not passing traffic — Restart (4), then Test (8)\033[0m"
+            ;;
         "running")
             echo -e "\033[1;34m💡 Tip: Test connection (8) to verify WARP is working correctly\033[0m"
             ;;
@@ -3069,9 +3344,10 @@ show_quick_actions_menu() {
     case $warp_status in
         "running") echo -e "\033[1;32m✅ Running\033[0m" ;;
         "installed") echo -e "\033[1;33m⚠️  Stopped\033[0m" ;;
+        "degraded") echo -e "\033[1;31m❌ Degraded (wtm restart-warp)\033[0m" ;;
         "not_installed") echo -e "\033[38;5;244m📦 Not installed\033[0m" ;;
     esac
-    
+
     printf "   \033[38;5;15m%-8s\033[0m " "Tor:"
     case $tor_status in
         "running") echo -e "\033[1;32m✅ Running\033[0m" ;;
@@ -3355,7 +3631,13 @@ test_connections() {
     echo -e "\033[1;37m📡 Testing WARP...\033[0m"
     local warp_status=$(check_warp_status)
     
-    if [ "$warp_status" = "running" ]; then
+    # A degraded WARP (interface up, probe failing) is exactly when the
+    # diagnostics below are needed — the old "Service not running" hid them.
+    if [ "$warp_status" = "running" ] || [ "$warp_status" = "degraded" ]; then
+        if [ "$warp_status" = "degraded" ]; then
+            printf "   \033[38;5;15m%-12s\033[0m \033[1;31m❌ Degraded — interface up, Cloudflare probe failing\033[0m\n" "Status:"
+            wg show warp 2>/dev/null | grep -E "(endpoint|latest handshake|transfer)" | sed 's/^/   /' || true
+        fi
         # Проверяем через WireGuard интерфейс
         if wg show warp >/dev/null 2>&1; then
             local warp_ip=$(curl -s --max-time 10 --interface warp https://ifconfig.me 2>/dev/null || echo "Failed")
@@ -3449,7 +3731,7 @@ test_connections() {
         fi
 
         if [ "$tor_dns" != "0" ]; then
-            if check_port_listening "$tor_dns"; then
+            if check_port_listening "$tor_dns" 127.0.0.1 udp; then
                 printf "   \033[38;5;15m%-12s\033[0m \033[1;32m✅ Accessible (127.0.0.1:%s)\033[0m\n" "DNS:" "$tor_dns"
             else
                 printf "   \033[38;5;15m%-12s\033[0m \033[1;31m❌ Configured but not listening on %s\033[0m\n" "DNS:" "$tor_dns"
@@ -3506,19 +3788,44 @@ install_tor_complete() {
     print_banner
     auto_install_script_if_needed
     detect_os
-    detect_arch
+    # No detect_arch: Tor comes from the distro, so it is not limited to the
+    # architectures wgcf ships binaries for.
     update_packages
     install_tor
 }
 
 remove_warp_client() {
     print_banner
+    confirm_action "Uninstall WARP? This deletes its config, account record and Xray snippets" || return 1
     uninstall_warp
 }
 
 remove_tor() {
     print_banner
+    if [ "${PURGE_MODE:-false}" = "true" ]; then
+        confirm_action "Uninstall Tor and PURGE $TOR_DATA_DIR (onion service keys) and torrc backups?" || return 1
+    else
+        confirm_action "Uninstall Tor? ($TOR_DATA_DIR and torrc backups are kept)" || return 1
+    fi
     uninstall_tor
+}
+
+# One question for both — then neither wrapper asks again.
+remove_all_services() {
+    print_banner
+    confirm_action "Uninstall BOTH WARP and Tor?" || return 1
+    local ASSUME_YES=true
+    remove_warp_client
+    remove_tor
+}
+
+# install-all: each service on its own. Chaining them with && skipped Tor
+# whenever WARP was simply already installed (install_warp returns 1 then).
+install_all_services() {
+    local rc=0
+    install_warp_client || rc=1
+    install_tor_complete || rc=1
+    return $rc
 }
 
 # ===== XRAY EXAMPLES FUNCTION =====
@@ -3716,10 +4023,10 @@ main() {
                 FORCE_INSTALL=true install_tor_complete
                 ;;
             install-all)
-                install_warp_client && install_tor_complete
+                install_all_services
                 ;;
             install-all-force|install-all-f)
-                FORCE_INSTALL=true install_warp_client && FORCE_INSTALL=true install_tor_complete
+                FORCE_INSTALL=true install_all_services
                 ;;
             remove-warp)
                 remove_warp_client
@@ -3931,7 +4238,7 @@ main() {
                     case "$choice" in
                         1) install_warp_client; read -p "Press Enter to continue..." ;;
                         2) install_tor_complete; read -p "Press Enter to continue..." ;;
-                        3) install_warp_client && install_tor_complete; read -p "Press Enter to continue..." ;;
+                        3) install_all_services; read -p "Press Enter to continue..." ;;
                         4) 
                             control_service start warp
                             control_service start tor
@@ -3949,9 +4256,8 @@ main() {
                             ;;
                         7) remove_warp_client; read -p "Press Enter to continue..." ;;
                         8) remove_tor; read -p "Press Enter to continue..." ;;
-                        9) 
-                            remove_warp_client
-                            remove_tor
+                        9)
+                            remove_all_services
                             read -p "Press Enter to continue..."
                             ;;
                         0) break ;;

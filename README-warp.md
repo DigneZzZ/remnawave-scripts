@@ -2,7 +2,7 @@
 
 # 🌐 WTM — WARP & Tor Manager
 
-[![Версия](https://img.shields.io/badge/wtm.sh-1.5.2-blue.svg)](#-что-нового)
+[![Версия](https://img.shields.io/badge/wtm.sh-1.6.2-blue.svg)](#-что-нового)
 [![WARP+](https://img.shields.io/badge/WARP%2B-supported-f38020.svg)](#-warp-подписка--license-key)
 [![Xray](https://img.shields.io/badge/Xray-native_wireguard_outbound-brightgreen.svg)](#-интеграция-с-xray)
 [![Лицензия MIT](https://img.shields.io/badge/Лицензия-MIT-yellow.svg)](./LICENSE)
@@ -21,6 +21,9 @@
 
 | Версия | Главное |
 |---|---|
+| **1.6.2** | DNS восстанавливается при **любом** исходе `install-warp` (trap на EXIT/INT/TERM), на IPv6-only — IPv6-резолверы, собственный бэкап `/etc/resolv.conf.wtm-backup`; `Table = off` проверяется (без него конфиг не ставится) + loose `rp_filter` на `warp`; `--force` перезапускает сервис с новым ключом; Tor `DNSPort` проверяется по UDP; `limited` = WARP+; `install-all` ставит Tor, даже если WARP уже есть; EPEL для Tor на EL; состояние `DEGRADED` для WARP; `remove-warp`/`remove-tor` спрашивают подтверждение (`--yes`), `remove-tor` сохраняет `/var/lib/tor` и бэкапы `torrc` (полная очистка — `--purge`) |
+| **1.6.1** | Hotfix установки Tor на Debian/Ubuntu: `tor --verify-config` запускается так же, как штатный юнит (`--defaults-torrc`, учётка демона), — корректный конфиг больше не отбраковывается; при неудачной проверке возвращается предыдущий `torrc` |
+| **1.6.0** | Tor больше не врёт о своём состоянии: `wtm repair-tor`, watchdog для Tor, строка `Circuit:` (реальная проверка через `check.torproject.org`), состояние `BROKEN`, `--dns-port` (DNS через Tor, наследуется при переустановке), честный `new-identity` (NEWNYM); управление реальным юнитом `tor@default`; запрет отката через `self-update` |
 | **1.5.2** | Проверка соединения принимает `warp=plus`: у WARP+-аккаунтов Cloudflare trace возвращает `warp=plus`, а не `warp=on` — установка и апгрейд больше не рапортуют ложный сбой; `wtm test` явно помечает WARP+ (#36) |
 | **1.5.1** | `wgcf` вызывается с `--config` (переменная окружения `WGCF_ACCOUNT` современным wgcf игнорируется) — `wtm status` теперь корректно показывает `Account: WARP+ / Free` |
 | **1.5.0** | Поддержка **WARP+**: `wtm warp-plus <KEY>` для апгрейда на месте, `install-warp --license <KEY>` для установки сразу с подпиской |
@@ -82,7 +85,7 @@ sudo wtm install-all                     # оба сервиса
 | `warp-plus <KEY>` | Апгрейд установленного WARP до WARP+ (идемпотентно) |
 | `regen-warp-xray` | Пересобрать Xray-сниппеты + пересчитать `reserved` |
 | `xray-examples` / `usage-examples` | Ваш готовый Xray-конфиг / примеры использования |
-| `remove-warp` / `remove-tor` | Удаление (вычищает watchdog и сниппеты) |
+| `remove-warp` / `remove-tor` | Удаление с подтверждением (`--yes` — без вопроса); вычищает watchdog и сниппеты. `remove-tor` сохраняет `/var/lib/tor` и бэкапы `torrc`, `remove-tor --purge` удаляет всё |
 | `self-update` / `check-updates` / `version` | Обновление скрипта (двухстадийное, с валидацией) |
 
 ## 🚀 WARP+ (подписка / license key)
