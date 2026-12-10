@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # ╔════════════════════════════════════════════════════════════════╗
 # ║  Selfsteal - Web Server for Reality Traffic Masking           ║
-# ║  Supports: Caddy (default) and Nginx (--nginx flag)           ║
+# ║  Supports: Caddy and Nginx (asked on install, or by flag)     ║
 # ║                                                                ║
 # ║  Project: gig.ovh                                              ║
 # ║  Author:  DigneZzZ (https://github.com/DigneZzZ)               ║
 # ║  License: MIT                                                  ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=2.11.2
+# VERSION=2.12.0
 
-SCRIPT_VERSION="2.11.2"
+SCRIPT_VERSION="2.12.0"
 
 # Handle @ prefix for consistency with other scripts
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -94,6 +94,7 @@ RANDOMIZE_TEMPLATE=true
 # By default uses Unix socket for better performance
 # Use --tcp flag to switch to TCP port
 USE_SOCKET=true
+SOCKET_MODE_FLAG=""   # "--tcp"/"--socket" when given; warned about if Caddy is used
 SOCKET_PATH="/dev/shm/nginx.sock"
 
 # Docker Configuration (will be set based on web server)
@@ -1748,8 +1749,9 @@ ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --help|-h)
-            show_help
-            exit 0
+            # show_help is defined further down; dispatch it with the commands.
+            COMMAND="help"
+            break
             ;;
         --version|-v)
             echo "Selfsteal Management Script v$SCRIPT_VERSION"
@@ -1789,17 +1791,13 @@ while [ $# -gt 0 ]; do
         --tcp)
             # Use TCP port instead of Unix socket (nginx only)
             USE_SOCKET=false
-            if [ "$WEB_SERVER" != "nginx" ] && [ "$WEB_SERVER_EXPLICIT" != true ]; then
-                log_warning "--tcp flag is only applicable to Nginx, will be ignored for Caddy"
-            fi
+            SOCKET_MODE_FLAG="--tcp"
             shift
             ;;
         --socket)
             # Use Unix socket (default for nginx)
             USE_SOCKET=true
-            if [ "$WEB_SERVER" != "nginx" ] && [ "$WEB_SERVER_EXPLICIT" != true ]; then
-                log_warning "--socket flag is only applicable to Nginx, will be ignored for Caddy"
-            fi
+            SOCKET_MODE_FLAG="--socket"
             shift
             ;;
         --h3|--quic|--enable-h3)
@@ -1948,6 +1946,53 @@ detect_existing_installation() {
     init_web_server_config
 }
 
+# Ask which web server to install when none was chosen by flag.
+# Asks only on a fresh host in an interactive terminal: --caddy/--nginx,
+# --force and non-interactive runs keep the old default (Caddy).
+# An existing installation is kept as the target, so a bare `install`
+# never offers to replace Nginx with Caddy by accident.
+installed_web_server_exists() {
+    [ -f "/opt/nginx-selfsteal/docker-compose.yml" ] || [ -f "/opt/caddy/docker-compose.yml" ]
+}
+
+stdin_is_terminal() {
+    [ -t 0 ]
+}
+
+select_web_server_interactive() {
+    [ "$WEB_SERVER_EXPLICIT" = true ] && return 0
+
+    if installed_web_server_exists; then
+        detect_existing_installation
+        return 0
+    fi
+
+    [ "$FORCE_MODE" = true ] && return 0
+    stdin_is_terminal || return 0
+
+    local nginx_mode="Unix socket"
+    [ "$USE_SOCKET" = false ] && nginx_mode="TCP"
+
+    echo -e "${WHITE}🌐 Select web server:${NC}"
+    echo -e "   ${WHITE}1)${NC} Caddy ${GRAY}(default; automatic SSL)${NC}"
+    echo -e "   ${WHITE}2)${NC} Nginx ${GRAY}($nginx_mode; quieter against active probing)${NC}"
+    echo
+
+    local choice
+    while true; do
+        read -r -p "Select option [1-2, Enter = 1]: " choice || choice=""
+        case "$choice" in
+            ""|1) WEB_SERVER="caddy"; break ;;
+            2)    WEB_SERVER="nginx"; break ;;
+            *)    echo -e "${RED}❌ Enter 1 or 2${NC}" ;;
+        esac
+    done
+    # WEB_SERVER_EXPLICIT stays false: the answer is per install attempt, so a
+    # cancelled install (or uninstall + install) in the menu asks again.
+    init_web_server_config
+    echo
+}
+
 # Initialize config
 init_web_server_config
 # Fetch IP address with fallback
@@ -1959,7 +2004,12 @@ get_server_ip() {
     ip="127.0.0.1"
     echo "${ip:-127.0.0.1}"
 }
-NODE_IP=$(get_server_ip)
+# help needs no network; skip the IP lookup so it prints at once offline.
+if [ "$COMMAND" = "help" ]; then
+    NODE_IP=""
+else
+    NODE_IP=$(get_server_ip)
+fi
 
 # Check if running as root
 check_running_as_root() {
@@ -3130,6 +3180,10 @@ install_command() {
     fi
     
     clear
+    select_web_server_interactive
+    if [ "$WEB_SERVER" = "caddy" ] && [ -n "$SOCKET_MODE_FLAG" ]; then
+        log_warning "$SOCKET_MODE_FLAG applies to Nginx only, ignored for Caddy"
+    fi
     local server_display_name
     if [ "$WEB_SERVER" = "nginx" ]; then
         server_display_name="Nginx"
@@ -3170,6 +3224,11 @@ install_command() {
         # Check if trying to install the same server
         if [ "$existing_install" = "$WEB_SERVER" ]; then
             echo -e "${YELLOW}⚠️  $existing_name is already installed${NC}"
+            if [ "$WEB_SERVER_EXPLICIT" != true ] && [ "$FORCE_MODE" != true ]; then
+                local other_flag="--nginx"
+                [ "$existing_install" = "nginx" ] && other_flag="--caddy"
+                echo -e "${GRAY}   To switch web server: $APP_NAME $other_flag install${NC}"
+            fi
             
             # In force mode, automatically reinstall
             if [ "$FORCE_MODE" = true ]; then
@@ -5362,7 +5421,8 @@ show_help() {
     echo
     echo -e "${WHITE}Server Options:${NC}"
     printf "   ${CYAN}%-22s${NC} %s\n" "--nginx" "Use Nginx as web server"
-    printf "   ${CYAN}%-22s${NC} %s\n" "--caddy" "Use Caddy as web server (default)"
+    echo -e "   ${GRAY}Without --caddy/--nginx, install asks which one to use${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--caddy" "Use Caddy as web server (default without a TTY or with --force)"
     echo
     echo -e "${WHITE}Caddy Options:${NC}"
     printf "   ${CYAN}%-22s${NC} %s\n" "--h3, --quic" "Enable HTTP/3 (QUIC) — OFF by default"
@@ -5401,6 +5461,9 @@ show_help() {
     printf "   ${CYAN}%-12s${NC} %s\n" "update" "🔄 Check for script updates and report the NGINX version"
     echo
     echo -e "${WHITE}One-liner Install Examples:${NC}"
+    echo -e "  ${GRAY}# Interactive: asks Caddy or Nginx${NC}"
+    echo -e "  ${CYAN}$APP_NAME install${NC}"
+    echo
     echo -e "  ${GRAY}# Nginx with auto ACME (interactive)${NC}"
     echo -e "  ${CYAN}$APP_NAME --nginx install${NC}"
     echo
@@ -5786,13 +5849,19 @@ main_menu() {
     check_for_updates_silent
     
     local server_name
-    if [ "$WEB_SERVER" = "nginx" ]; then
-        server_name="Nginx"
-    else
-        server_name="Caddy"
-    fi
-    
+
     while true; do
+        # Re-evaluated each pass: install from the menu may switch WEB_SERVER.
+        if [ "$WEB_SERVER" = "nginx" ]; then
+            server_name="Nginx"
+        else
+            server_name="Caddy"
+        fi
+        # Fresh host, no flag: the installer will ask, so name both.
+        if [ "$WEB_SERVER_EXPLICIT" != true ] && [ ! -f "$APP_DIR/docker-compose.yml" ]; then
+            server_name="Caddy / Nginx"
+        fi
+
         clear
         echo -e "${WHITE}🔗 $server_name for Reality Selfsteal${NC}"
         echo -e "${GRAY}Management System v$SCRIPT_VERSION${NC}"
