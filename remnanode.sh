@@ -3955,10 +3955,10 @@ find_node_service_range() {
         function close_svc(e) {
             if (cur && cur_is_node && !done) { print cur, e; done = 1 }
         }
-        /^services:[[:space:]]*$/ { ins = 1; next }
+        /^services:[[:space:]]*(#.*)?$/ { ins = 1; next }
         ins && /^[^[:space:]#]/ { close_svc(last); ins = 0; next }
         ins {
-            if ($0 ~ /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*$/) {
+            if ($0 ~ /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*(#.*)?$/) {
                 ind = $0; sub(/[^[:space:]].*/, "", ind)
                 if (sind == "") sind = ind
                 if (ind == sind) { close_svc(last); cur = NR; cur_is_node = 0 }
@@ -4018,19 +4018,26 @@ node_compose_edit_volumes() {
                 if (t == pi "volumes:") { key = n; break }
                 if (t ~ ("^" pi "#[[:space:]]*volumes:$")) { key = n; commented = 1; break }
             }
+            # The list under the key ends at the next line indented like a
+            # service property (or less). Only items inside it are dropped,
+            # never items of environment:, cap_add: and the like.
+            vend = key
+            if (key)
+                for (n = key + 1; n <= e; n++) {
+                    if (lines[n] ~ /^[[:space:]]*(#|$)/) { vend = n; continue }
+                    ind = lines[n]; sub(/[^[:space:]].*/, "", ind)
+                    if (length(ind) <= length(pi)) break
+                    vend = n
+                }
             # Count the items that survive dropping (active key only).
             kept = 0
             if (key && !commented)
-                for (n = key + 1; n <= e; n++) {
-                    if (lines[n] ~ /^[[:space:]]*(#|$)/) continue
-                    ind = lines[n]; sub(/[^[:space:]].*/, "", ind)
-                    if (length(ind) <= length(pi)) break
-                    if (!is_drop(lines[n])) kept++
-                }
+                for (n = key + 1; n <= vend; n++)
+                    if (lines[n] !~ /^[[:space:]]*(#|$)/ && !is_drop(lines[n])) kept++
             for (n = 1; n <= NR; n++) {
                 line = lines[n]
                 if (n >= s && n <= e) {
-                    if (n > key && key && is_drop(line)) continue
+                    if (key && n > key && n <= vend && is_drop(line)) continue
                     if (n == key) {
                         if (nadd) { print pi "volumes:"; printf "%s", add; continue }
                         if (!commented && kept == 0) { print pi "# volumes:"; continue }
@@ -4286,13 +4293,12 @@ XRAY_S6_LOG="/var/log/xray/current"
 XRAY_SUPERVISOR_OUT_LOG="/var/log/supervisor/xray.out.log"
 XRAY_SUPERVISOR_ERR_LOG="/var/log/supervisor/xray.err.log"
 detect_xray_log_layout() {
-    if docker exec "$APP_NAME" test -f "$XRAY_S6_LOG" 2>/dev/null; then
+    if docker exec "$APP_NAME" test -f "$XRAY_S6_LOG" 2>/dev/null \
+        || docker exec "$APP_NAME" test -d /var/log/xray 2>/dev/null; then
+        # s6 image (the dir exists even before Xray writes its first line)
         echo "s6 $XRAY_S6_LOG"
     elif docker exec "$APP_NAME" test -d /var/log/supervisor 2>/dev/null; then
         echo "supervisor $XRAY_SUPERVISOR_OUT_LOG $XRAY_SUPERVISOR_ERR_LOG"
-    elif docker exec "$APP_NAME" test -d /var/log/xray 2>/dev/null; then
-        # s6 image, Xray has not written anything yet
-        echo "s6 $XRAY_S6_LOG"
     else
         return 1
     fi
@@ -4394,9 +4400,10 @@ xray_log_err() {
     fi
     echo
     # -t (no -i): Ctrl+C closes the pty, so tail inside the container exits too.
-    # tr strips the CR the pty adds; the filter runs on the host (GNU grep).
+    # sed -u strips the CR the pty adds without block-buffering (tr would hold
+    # lines back until 4 KB accumulate); the filter runs on the host (GNU tools).
     docker exec -t "$APP_NAME" tail -n 0 -f "$file" \
-        | tr -d '\r' | grep --line-buffered -E "$XRAY_ERROR_PATTERN" || true
+        | sed -u 's/\r$//' | grep --line-buffered -E "$XRAY_ERROR_PATTERN" || true
 }
 
 edit_command() {

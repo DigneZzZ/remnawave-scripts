@@ -617,10 +617,10 @@ find_node_service_range() {
         function close_svc(e) {
             if (cur && cur_is_node && !done) { print cur, e; done = 1 }
         }
-        /^services:[[:space:]]*$/ { ins = 1; next }
+        /^services:[[:space:]]*(#.*)?$/ { ins = 1; next }
         ins && /^[^[:space:]#]/ { close_svc(last); ins = 0; next }
         ins {
-            if ($0 ~ /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*$/) {
+            if ($0 ~ /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*(#.*)?$/) {
                 ind = $0; sub(/[^[:space:]].*/, "", ind)
                 if (sind == "") sind = ind
                 if (ind == sind) { close_svc(last); cur = NR; cur_is_node = 0 }

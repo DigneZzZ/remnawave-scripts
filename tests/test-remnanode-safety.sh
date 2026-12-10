@@ -358,6 +358,44 @@ EOF
     assert_eq "$(awk '/^  remnanode:/{n=1} n && /usr\/local\/bin\/xray/{print "yes"; exit}' "$COMPOSE_FILE")" "yes"
     it "the other service still has its own mount"
     assert_contains "$(cat "$COMPOSE_FILE")" "/srv/geoip.dat:/data/geoip.dat"
+    cat > "$SANDBOX/env.yml" <<EOF
+services:  # main stack
+  remnanode:  # the node
+    image: "remnawave/node:latest"
+    environment:
+      - XRAY_PATH=$XRAY_FILE
+      - GEO=/opt/geoip.dat
+    volumes:
+      # external core
+      - $XRAY_FILE:/usr/local/bin/xray
+
+      - $GEOIP_FILE:/usr/local/share/xray/geoip.dat
+    restart: always
+EOF
+    node_compose_edit_volumes "$SANDBOX/env.yml" "" "$drop"
+    it "dropping mounts never touches environment: items"
+    assert_contains "$(cat "$SANDBOX/env.yml")" "XRAY_PATH=$XRAY_FILE"
+    it "environment: items containing geoip.dat survive too"
+    assert_contains "$(cat "$SANDBOX/env.yml")" "GEO=/opt/geoip.dat"
+    it "comments on services:/service lines are tolerated and mounts are dropped"
+    assert_not_contains "$(cat "$SANDBOX/env.yml")" ":/usr/local/bin/xray"
+    it "properties after the volumes list are kept"
+    assert_contains "$(cat "$SANDBOX/env.yml")" "    restart: always"
+    cat > "$SANDBOX/env2.yml" <<EOF
+services:
+  remnanode:
+    image: remnawave/node:latest
+    volumes:
+      - $XRAY_FILE:/usr/local/bin/xray
+    environment:
+      - XRAY_PATH=$XRAY_FILE
+      - GEO=/opt/geoip.dat
+EOF
+    node_compose_edit_volumes "$SANDBOX/env2.yml" "" "$drop"
+    it "environment: after volumes: keeps items that match the drop patterns"
+    assert_contains "$(cat "$SANDBOX/env2.yml")" "XRAY_PATH=$XRAY_FILE"
+    it "and the matching volume item itself is dropped"
+    assert_not_contains "$(cat "$SANDBOX/env2.yml")" ":/usr/local/bin/xray"
     printf 'services:\n  web:\n    image: nginx\n' > "$SANDBOX/nonode.yml"
     it "no remnawave/node service: the helper refuses"
     if node_compose_edit_volumes "$SANDBOX/nonode.yml" "$add" ""; then fail "edited a file without a node service"; else pass; fi
