@@ -157,7 +157,7 @@ Re-running `init` on a node where NetBird is already installed keeps it and only
     executable: /bin/bash
   register: netbird_status
   changed_when: false
-  failed_when: false               # rc 1 = not connected
+  failed_when: netbird_status.rc not in [0, 1]   # rc 1 = not connected
 ```
 
 Exit codes: `0` — success, non-zero — error (`FAILED: …` and details go to stderr, so check `rc`, not stdout; see the table above).

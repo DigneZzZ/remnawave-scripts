@@ -601,9 +601,11 @@ upgrade_netbird_package() {
         apt)
             apt-get "${APT_OPTS[@]}" update -qq || \
                 print_warning "apt-get update завершился с ошибкой, продолжаю с текущими индексами"
-            # --only-upgrade пропускает netbird-ui, если он не установлен
+            # netbird-ui только если он установлен: иначе apt может вернуть 100
+            local -a pkgs=(netbird)
+            dpkg -s netbird-ui &>/dev/null && pkgs+=(netbird-ui)
             DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y -qq \
-                --only-upgrade netbird netbird-ui >/dev/null || return 1
+                --only-upgrade "${pkgs[@]}" >/dev/null || return 1
             ;;
         dnf|yum)
             local -a pkgs=(netbird)
@@ -626,8 +628,22 @@ upgrade_netbird_package() {
     return 0
 }
 
-# Удаление пакета (только бинарник, конфиги не трогаем)
+# Удаление netbird без конфигов: пакетом (apt/dnf/yum) или, при бинарной
+# установке официальным установщиком, — сервис + бинарник
 remove_netbird_package() {
+    if ! is_netbird_package_installed; then
+        local bin=""
+        hash -r 2>/dev/null || true
+        bin=$(command -v netbird 2>/dev/null) || bin=""
+        if [[ -n "$bin" ]]; then
+            netbird service stop >/dev/null 2>&1 || true
+            netbird service uninstall >/dev/null 2>&1 || true
+            rm -f "$bin" || true
+        fi
+        is_netbird_installed || return 0
+        print_warning "Бинарник netbird всё ещё на месте после удаления"
+        return 1
+    fi
     case "$PACKAGE_MGR" in
         apt)
             # netbird-ui существует только на десктопах — удаляем при наличии
@@ -915,7 +931,11 @@ cmd_update() {
 
     local new_version
     new_version=$(get_installed_version)
-    print_success "NetBird обновлен до версии: ${new_version:-unknown}"
+    if [[ -n "$current_version" && "$new_version" == "$current_version" ]]; then
+        print_warning "Версия не изменилась (${new_version}): новее в репозитории нет или репозиторий NetBird не подключён"
+    else
+        print_success "NetBird обновлен до версии: ${new_version:-unknown}"
+    fi
 
     # Восстанавливаем подключение (peer уже зарегистрирован, ключ не обязателен)
     ensure_service_running || true

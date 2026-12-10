@@ -188,6 +188,17 @@ it "and NetBird is present afterwards"
 assert_file_exists "$SANDBOX/bin/netbird"
 nb_teardown
 
+nb_setup; nb_install_fake bin; FORCE_MODE=true
+it "a forced reinstall of a binary (non-package) install removes the binary and reinstalls"
+out=$(in_script install_netbird)
+assert_contains "$out" "RC=0"
+it "and uninstalls the old service first"
+assert_contains "$(cat "$CALLS")" "netbird service uninstall"
+it "and NetBird is present afterwards"
+assert_file_exists "$SANDBOX/bin/netbird"
+FORCE_MODE=false
+nb_teardown
+
 # --- G2: update never removes the package -----------------------------------
 
 nb_setup; nb_install_fake deb
@@ -210,6 +221,28 @@ it "and leaves NetBird installed"
 assert_file_exists "$SANDBOX/bin/netbird"
 it "and does not fall back to removing the package"
 assert_not_contains "$(cat "$CALLS")" " remove "
+nb_teardown
+
+nb_setup; nb_install_fake deb
+it "apt upgrade does not name netbird-ui when it is not installed"
+in_script cmd_update >/dev/null
+assert_not_contains "$(cat "$CALLS")" "netbird-ui"
+nb_teardown
+
+nb_setup; nb_install_fake deb
+get_latest_version() { echo ""; }     # API unavailable
+cat > "$SANDBOX/bin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+echo "apt-get $*" >> "$CALLS"
+exit 0
+STUB
+chmod +x "$SANDBOX/bin/apt-get"
+out=$(in_script cmd_update)
+it "an upgrade that leaves the version unchanged says so instead of 'updated'"
+assert_contains "$out" "Версия не изменилась"
+it "and does not claim an update"
+assert_not_contains "$out" "NetBird обновлен до версии"
+get_latest_version() { echo "0.31.0"; }
 nb_teardown
 
 nb_setup; nb_install_fake bin; export STUB_CURL_FAIL=1
