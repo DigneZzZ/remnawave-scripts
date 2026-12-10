@@ -4,7 +4,7 @@
 # VERSION=6.8.0
 
 SCRIPT_VERSION="6.8.0"
-BACKUP_SCRIPT_VERSION="1.6.0"  # Версия backup скрипта создаваемого Schedule функцией
+BACKUP_SCRIPT_VERSION="1.7.0"  # Версия backup скрипта создаваемого Schedule функцией
 
 # Original invocation, captured before any shifting, so a self-update can
 # re-exec the new script with exactly the command the user typed.
@@ -106,13 +106,20 @@ while [[ $# -gt 0 ]]; do
 done
 
 
-# Fetch IP address from ipinfo.io API
-NODE_IP=$(curl -s -4 ifconfig.io)
+# Fetch IP address from ipinfo.io API (bounded: an unreachable ifconfig.io must
+# not hang every command; help/version output never needs it)
+NODE_IP=""
+case "$COMMAND" in
+    help|--help|-h|--version|-v) ;;
+    *)
+        NODE_IP=$(curl -s -4 --connect-timeout 3 --max-time 5 ifconfig.io 2>/dev/null || true)
 
-# If the IPv4 retrieval is empty, attempt to retrieve the IPv6 address
-if [ -z "$NODE_IP" ]; then
-    NODE_IP=$(curl -s -6 ifconfig.io)
-fi
+        # If the IPv4 retrieval is empty, attempt to retrieve the IPv6 address
+        if [ -z "$NODE_IP" ]; then
+            NODE_IP=$(curl -s -6 --connect-timeout 3 --max-time 5 ifconfig.io 2>/dev/null || true)
+        fi
+        ;;
+esac
 
 # Set default app name if not provided
 if [[ "$COMMAND" == "install" || "$COMMAND" == "install-script" ]] && [ -z "$APP_NAME" ]; then
@@ -124,6 +131,12 @@ fi
 if [ -z "$APP_NAME" ]; then
     SCRIPT_NAME=$(basename "$0")
     APP_NAME="${SCRIPT_NAME%.*}"
+    # Not a CLI name: `bash <(curl …)` runs as /dev/fd/63, `bash install-script.sh`
+    # (e.g. from an extracted backup) has no matching /opt dir — fall back to the default
+    if [[ "$APP_NAME" =~ ^[0-9]*$ ]] || [[ "$0" == /dev/fd/* ]] || [[ "$0" == /proc/*/fd/* ]] \
+        || { [[ "$SCRIPT_NAME" == *.sh ]] && [ ! -d "/opt/$APP_NAME" ]; }; then
+        APP_NAME="remnawave"
+    fi
 fi
 
 INSTALL_DIR="/opt"
@@ -2232,9 +2245,10 @@ validate_and_fix_backup_config() {
         fi
         
         # Пересоздаем конфигурационный файл с сохраненными данными
-        cat > "$BACKUP_CONFIG_FILE" << EOF
+        # backup-config.json holds the Telegram bot token: root-only
+        ( umask 077; cat > "$BACKUP_CONFIG_FILE" ) << EOF
 {
-  "app_name": "remnawave",
+  "app_name": "$APP_NAME",
   "schedule": "0 2 * * *",
   "compression": {
     "enabled": true,
@@ -2258,6 +2272,8 @@ validate_and_fix_backup_config() {
 }
 EOF
         
+        chmod 600 "$BACKUP_CONFIG_FILE" 2>/dev/null || true
+
         # Проверяем что новый файл валиден
         if jq . "$BACKUP_CONFIG_FILE" >/dev/null 2>&1; then
             echo -e "\033[1;32m✅ Backup configuration restored successfully\033[0m"
@@ -2287,9 +2303,11 @@ ensure_backup_dirs() {
     mkdir -p "$APP_DIR/backups" 2>/dev/null || true
     mkdir -p "$APP_DIR/temp" 2>/dev/null || true
     
+    chmod 700 "$APP_DIR/backups" 2>/dev/null || true
+
     if [ ! -f "$BACKUP_CONFIG_FILE" ]; then
         echo -e "\033[38;5;244m   Creating default backup configuration...\033[0m"
-        cat > "$BACKUP_CONFIG_FILE" << EOF
+        ( umask 077; cat > "$BACKUP_CONFIG_FILE" ) << EOF
 {
   "app_name": "$APP_NAME",
   "schedule": "0 2 * * *",
@@ -2316,7 +2334,9 @@ ensure_backup_dirs() {
 }
 EOF
     fi
-    
+    # The config carries the Telegram bot token
+    chmod 600 "$BACKUP_CONFIG_FILE" 2>/dev/null || true
+
     return 0
 }
 
@@ -2961,6 +2981,18 @@ schedule_configure_reverse_proxy() {
 }
 
 # Prints the Bot API base URL (custom if enabled in backup-config.json, no trailing slash)
+# curl config (read with `curl -K -`) carrying the request URL and optional proxy:
+# the bot token and proxy credentials stay out of argv, where `ps` shows them
+schedule_tg_curl_config() {
+    local url="$1" proxy="$2" v
+    v=$(printf '%s' "$url" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    printf 'url = "%s"\n' "$v"
+    if [ -n "$proxy" ]; then
+        v=$(printf '%s' "$proxy" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        printf 'proxy = "%s"\n' "$v"
+    fi
+}
+
 schedule_get_telegram_api_server() {
     local api_server="https://api.telegram.org"
     if [ -f "$BACKUP_CONFIG_FILE" ] && [ "$(jq -r '.telegram.use_custom_api // false' "$BACKUP_CONFIG_FILE" 2>/dev/null)" = "true" ]; then
@@ -3114,12 +3146,13 @@ schedule_update_config() {
     validate_and_fix_backup_config
     
     if [ ! -f "$BACKUP_CONFIG_FILE" ]; then
-        echo '{}' > "$BACKUP_CONFIG_FILE"
+        ( umask 077; echo '{}' > "$BACKUP_CONFIG_FILE" )
     fi
 
     local temp_file=$(mktemp)
     if jq "$key = $value" "$BACKUP_CONFIG_FILE" > "$temp_file" 2>/dev/null; then
         mv "$temp_file" "$BACKUP_CONFIG_FILE"
+        chmod 600 "$BACKUP_CONFIG_FILE" 2>/dev/null || true
     else
         echo -e "\033[1;31m❌ Failed to update backup configuration\033[0m"
         rm -f "$temp_file"
@@ -3288,6 +3321,146 @@ schedule_disable() {
 # Generated compose always uses service key "remnawave-db" while container_name
 # is "${APP_NAME}-db" — for custom --name installs they differ, so compose
 # commands (up/ps) must use the service name, not the container name.
+# ===== RESTORE SAFETY HELPERS =====
+
+# Absolute, symlink-free path of $1 (the entry itself need not exist, its parent
+# must). Restore changes directory and stops services, so a relative --file has
+# to be pinned to what the user meant before anything else happens.
+restore_abs_path() {
+    local p="$1" d b r
+    [ -n "$p" ] || return 1
+    if r=$(readlink -f -- "$p" 2>/dev/null) && [ -n "$r" ]; then
+        echo "$r"
+        return 0
+    fi
+    d=$(dirname -- "$p")
+    b=$(basename -- "$p")
+    d=$(cd -- "$d" 2>/dev/null && pwd -P) || return 1
+    case "$b" in
+        .|/) echo "$d" ;;
+        ..) dirname -- "$d" ;;
+        *) if [ "$d" = "/" ]; then echo "/$b"; else echo "$d/$b"; fi ;;
+    esac
+}
+
+# 0 when path $1 is directory $2 or lies below it (both absolute and canonical)
+restore_path_is_inside() {
+    case "$1/" in
+        "$2"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Validates --name / --path before anything is touched. Prints the resolved
+# target directory on success. An empty name or a bad base must never turn
+# "$base/$name" into /opt, / or another system directory.
+restore_resolve_target_dir() {
+    local name="$1" base="$2"
+
+    if ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        echo -e "\033[1;31m❌ Invalid app name: '$name'\033[0m" >&2
+        echo -e "\033[38;5;244m   Use letters, digits, '.', '_' or '-' (e.g. remnawave)\033[0m" >&2
+        return 1
+    fi
+
+    if [ -z "$base" ]; then
+        echo -e "\033[1;31m❌ Empty installation path (--path)\033[0m" >&2
+        return 1
+    fi
+    if [ -d "$base" ]; then
+        base=$(restore_abs_path "$base") || return 1
+    elif [[ "$base" != /* ]] || [[ "/$base/" == *"/../"* ]] || [[ "/$base/" == *"/./"* ]]; then
+        echo -e "\033[1;31m❌ Installation path must be an absolute path: '$base'\033[0m" >&2
+        return 1
+    fi
+    base="${base%/}"
+
+    local target="$base/$name"
+    case "$target" in
+        /bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|\
+        /usr/*bin|/usr/lib|/usr/local|/usr/share|/var/lib|/var/lib/docker|/var/log)
+            echo -e "\033[1;31m❌ Refusing to use system directory '$target' as the installation directory\033[0m" >&2
+            return 1
+            ;;
+    esac
+    echo "$target"
+}
+
+# Container name of the PostgreSQL service in ./docker-compose.yml. Compose files
+# hard-code container_name (a backup taken as 'remnawave' keeps 'remnawave-db' when
+# it is restored under another name), so "${app_name}-db" is only the last resort.
+# Must be called from the directory containing docker-compose.yml.
+resolve_db_container() {
+    local app_name="$1" svc name="" cid
+    svc=$(get_db_service_name)
+    if [ -f docker-compose.yml ]; then
+        name=$(awk -v svc="$svc" '
+            match($0, /^[[:space:]]+/) && substr($0, RLENGTH + 1) ~ ("^" svc ":[[:space:]]*$") { ind = RLENGTH; inside = 1; next }
+            inside && /^[[:space:]]*[^[:space:]#]/ { match($0, /^[[:space:]]*/); if (RLENGTH <= ind) inside = 0 }
+            inside && /^[[:space:]]+container_name:/ {
+                sub(/^[[:space:]]+container_name:[[:space:]]*/, ""); gsub(/["\047]/, ""); sub(/[[:space:]]+$/, "")
+                print; exit
+            }
+        ' docker-compose.yml 2>/dev/null)
+    fi
+    case "$name" in *'$'*) name="" ;; esac  # unresolved ${VAR}
+    if [ -z "$name" ]; then
+        cid=$(docker compose ps -q "$svc" 2>/dev/null | head -1)
+        [ -n "$cid" ] && name=$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's#^/##')
+    fi
+    echo "${name:-${app_name}-db}"
+}
+
+# Name of the PostgreSQL data volume declared in ./docker-compose.yml
+resolve_db_volume() {
+    local app_name="$1" vol=""
+    if [ -f docker-compose.yml ]; then
+        vol=$(grep -E "^[[:space:]]+name:[[:space:]]*['\"]?[A-Za-z0-9_.-]+-db-data['\"]?[[:space:]]*$" docker-compose.yml 2>/dev/null \
+            | head -1 | sed -E "s/^[[:space:]]+name:[[:space:]]*//; s/['\"]//g; s/[[:space:]]+$//")
+    fi
+    echo "${vol:-${app_name}-db-data}"
+}
+
+# Reads POSTGRES_USER/PASSWORD/DB from an .env file into the caller's
+# pg_user / pg_pass / pg_db variables (defaults: postgres).
+# (-f2- keeps passwords that contain '='; surrounding quotes are stripped)
+restore_read_pg_creds() {
+    local env_file="$1" v
+    pg_user="postgres"; pg_pass="postgres"; pg_db="postgres"
+    [ -f "$env_file" ] || return 0
+    v=$(grep "^POSTGRES_USER=" "$env_file" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$v" ] && pg_user="$v"
+    v=$(grep "^POSTGRES_PASSWORD=" "$env_file" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$v" ] && pg_pass="$v"
+    v=$(grep "^POSTGRES_DB=" "$env_file" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$v" ] && pg_db="$v"
+    return 0
+}
+
+# Waits until PostgreSQL in container $1 accepts connections (max $3 seconds)
+restore_wait_pg_ready() {
+    local container="$1" user="$2" max="${3:-60}" i=0
+    while [ "$i" -lt "$max" ]; do
+        docker exec "$container" pg_isready -U "$user" >/dev/null 2>&1 && return 0
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Asked when the current database cannot be dumped (e.g. the install is already
+# broken). Without an explicit "yes" on a terminal the restore stops untouched.
+restore_confirm_without_safety_dump() {
+    echo -e "\033[1;31m❌ Could not create a database safety dump of the current installation\033[0m"
+    echo -e "\033[38;5;244m   Without it the current database cannot be recovered if the restore fails.\033[0m"
+    if [ ! -t 0 ]; then
+        echo -e "\033[38;5;244m   Aborting (no terminal to confirm). Nothing has been changed.\033[0m"
+        return 1
+    fi
+    local answer=""
+    read -r -p "Type 'yes' to continue WITHOUT a database safety dump: " answer
+    [ "$answer" = "yes" ] && return 0
+    echo -e "\033[38;5;250mRestore aborted. Nothing has been changed.\033[0m"
+    return 1
+}
+
 get_db_service_name() {
     local svc
     svc=$(docker compose config --services 2>/dev/null | grep -E -- '-db$' | head -1)
@@ -3308,7 +3481,9 @@ get_db_service_name() {
 # Must be called from the directory containing docker-compose.yml, services down.
 ensure_db_volume_pg_compatibility() {
     local target_app_name="$1"
-    local volume_name="${target_app_name}-db-data"
+    local mode="${2:-ask}"  # "auto": recreate without asking (rollback, dump in hand)
+    local volume_name
+    volume_name=$(resolve_db_volume "$target_app_name")
 
     docker volume inspect "$volume_name" >/dev/null 2>&1 || return 0  # fresh volume
 
@@ -3335,9 +3510,17 @@ ensure_db_volume_pg_compatibility() {
     echo -e "\033[38;5;250m   The database container cannot start with this combination.\033[0m"
     echo
     echo -e "\033[38;5;250m   The restore imports all data from the backup SQL dump, so the\033[0m"
-    echo -e "\033[38;5;250m   volume can be safely recreated (a safety backup was already made).\033[0m"
+    echo -e "\033[38;5;250m   volume can be recreated.\033[0m"
+    if [ -n "$RESTORE_SAFETY_BACKUP_DIR" ] && [ -s "$RESTORE_SAFETY_BACKUP_DIR/database_safety.sql" ]; then
+        echo -e "\033[38;5;250m   Current data is saved in: $RESTORE_SAFETY_BACKUP_DIR/database_safety.sql\033[0m"
+    else
+        echo -e "\033[1;31m   No safety dump of the data in this volume exists — it will be lost!\033[0m"
+    fi
     echo
-    read -p "Recreate DB volume '$volume_name' and continue? [y/N]: " -r recreate_volume
+    local recreate_volume="y"
+    if [ "$mode" != "auto" ]; then
+        read -p "Recreate DB volume '$volume_name' and continue? [y/N]: " -r recreate_volume
+    fi
 
     if [[ ! $recreate_volume =~ ^[Yy]$ ]]; then
         echo -e "\033[1;33m⚠️  Restore aborted due to PostgreSQL version mismatch\033[0m"
@@ -3363,10 +3546,12 @@ log_restore_operation() {
     local operation="$1"
     local status="$2"
     local details="$3"
-    local restore_log_file="$APP_DIR/logs/restore.log"
-    
+    # restore_from_backup points this outside the install dir: a full restore
+    # moves that directory away, and logging must not re-create it midway
+    local restore_log_file="${RESTORE_LOG_FILE:-$APP_DIR/logs/restore.log}"
+
     # Создаем директорию для логов если не существует
-    mkdir -p "$(dirname "$restore_log_file")"
+    mkdir -p "$(dirname "$restore_log_file")" 2>/dev/null || return 0
     
     local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
     local log_entry="[$timestamp] RESTORE: $operation - $status"
@@ -3375,7 +3560,7 @@ log_restore_operation() {
         log_entry="$log_entry - $details"
     fi
     
-    echo "$log_entry" >> "$restore_log_file"
+    echo "$log_entry" >> "$restore_log_file" 2>/dev/null
     
     # Дополнительно выводим в основной лог если функция доступна
     if declare -f log_message >/dev/null 2>&1; then
@@ -3728,173 +3913,214 @@ create_safety_backup() {
     local target_dir="$1"
     local app_name="$2"
     local backup_dir="$3"
-    
+
+    # Location of this run's safety backup, used by rollback_from_safety_backup
+    RESTORE_SAFETY_BACKUP_DIR=""
+
     if [ ! -d "$target_dir" ]; then
         echo -e "\033[38;5;244m   No existing installation found, skipping safety backup\033[0m"
         log_restore_operation "Safety Backup" "INFO" "No existing installation found"
         return 0
     fi
-    
-    echo -e "\033[38;5;250m📝 Creating safety backup before restore...\033[0m"
-    
-    local safety_backup_dir="$backup_dir/safety_backup_$(date +%Y%m%d_%H%M%S)"
-    mkdir -p "$safety_backup_dir"
-    
-    # Создаем дамп базы данных если она работает
-    if [ -f "$target_dir/docker-compose.yml" ]; then
-        cd "$target_dir"
-        local db_container="${app_name}-db"
-        local db_service
-        db_service=$(get_db_service_name)
 
-        if docker compose ps -q "$db_service" 2>/dev/null | grep -q .; then
-            echo -e "\033[38;5;244m   Creating database dump...\033[0m"
-            
-            local postgres_user="postgres"
-            local postgres_password="postgres"
-            local postgres_db="postgres"
-            
-            # Читаем настройки из .env если доступны
-            # (-f2- не обрезает пароли со знаком '='; кавычки срезаем)
-            if [ -f "$target_dir/.env" ]; then
-                local env_val
-                env_val=$(grep "^POSTGRES_USER=" "$target_dir/.env" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$env_val" ] && postgres_user="$env_val"
-                env_val=$(grep "^POSTGRES_PASSWORD=" "$target_dir/.env" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$env_val" ] && postgres_password="$env_val"
-                env_val=$(grep "^POSTGRES_DB=" "$target_dir/.env" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$env_val" ] && postgres_db="$env_val"
+    echo -e "\033[38;5;250m📝 Creating safety backup before restore...\033[0m"
+
+    local safety_backup_dir="$backup_dir/safety_backup_$(date +%Y%m%d_%H%M%S)"
+    # dumps hold the whole database: root-only
+    if ! ( umask 077; mkdir -p "$safety_backup_dir" ); then
+        echo -e "\033[1;31m❌ Cannot create safety backup directory: $safety_backup_dir\033[0m"
+        log_restore_operation "Safety Backup" "ERROR" "Cannot create $safety_backup_dir"
+        return 1
+    fi
+    chmod 700 "$backup_dir" "$safety_backup_dir" 2>/dev/null || true
+    RESTORE_SAFETY_BACKUP_DIR="$safety_backup_dir"
+
+    # Дамп базы данных. Если БД остановлена — поднимаем её только ради дампа:
+    # дальше restore делает DROP SCHEMA, и без полного дампа откатываться некуда.
+    if [ -f "$target_dir/docker-compose.yml" ]; then
+        local db_service db_container started_db=false
+        db_service=$(cd "$target_dir" && get_db_service_name)
+        db_container=$(cd "$target_dir" && resolve_db_container "$app_name")
+
+        local pg_user pg_pass pg_db
+        restore_read_pg_creds "$target_dir/.env"
+
+        if ! (cd "$target_dir" && docker compose ps -q "$db_service" 2>/dev/null | grep -q .); then
+            echo -e "\033[38;5;244m   Database is not running, starting it to take a safety dump...\033[0m"
+            if ! (cd "$target_dir" && docker compose up -d "$db_service") >/dev/null 2>&1; then
+                echo -e "\033[1;31m❌ Failed to start the database service ($db_service)\033[0m"
+                log_restore_operation "Database Safety Backup" "ERROR" "Cannot start $db_service for the safety dump"
+                return 2
             fi
-            
-            if docker exec -e PGPASSWORD="$postgres_password" "$db_container" \
-                pg_dump -U "$postgres_user" -d "$postgres_db" --clean --if-exists > "$safety_backup_dir/database_safety.sql" 2>/dev/null; then
-                echo -e "\033[1;32m✅ Database safety backup created\033[0m"
-                log_restore_operation "Database Safety Backup" "SUCCESS" "Database dump created"
-            else
-                echo -e "\033[1;33m⚠️  Failed to create database safety backup\033[0m"
-                log_restore_operation "Database Safety Backup" "WARNING" "Failed to create database dump"
-            fi
+            started_db=true
+        fi
+
+        echo -e "\033[38;5;244m   Creating database dump...\033[0m"
+        local dump_ok=false
+        if restore_wait_pg_ready "$db_container" "$pg_user" 60 \
+            && ( umask 077; docker exec -e PGPASSWORD="$pg_pass" "$db_container" \
+                pg_dump -U "$pg_user" -d "$pg_db" --clean --if-exists > "$safety_backup_dir/database_safety.sql" 2>/dev/null ) \
+            && [ -s "$safety_backup_dir/database_safety.sql" ]; then
+            dump_ok=true
+        fi
+
+        if [ "$started_db" = true ]; then
+            (cd "$target_dir" && docker compose stop "$db_service") >/dev/null 2>&1 || true
+        fi
+
+        if [ "$dump_ok" = true ]; then
+            echo -e "\033[1;32m✅ Database safety dump: $safety_backup_dir/database_safety.sql\033[0m"
+            log_restore_operation "Database Safety Backup" "SUCCESS" "Database dump created: $safety_backup_dir/database_safety.sql"
+        else
+            rm -f "$safety_backup_dir/database_safety.sql"
+            echo -e "\033[1;31m❌ Failed to create database safety dump (container: $db_container)\033[0m"
+            log_restore_operation "Database Safety Backup" "ERROR" "Failed to create database dump"
+            return 2
         fi
     fi
-    
+
     # Копируем важные файлы конфигурации
     echo -e "\033[38;5;244m   Backing up configuration files...\033[0m"
-    
+
     local files_copied=0
     for file in docker-compose.yml .env .env.subscription app-config.json backup-config.json config.json settings.yml remnawave.conf; do
         if [ -f "$target_dir/$file" ]; then
-            cp "$target_dir/$file" "$safety_backup_dir/" 2>/dev/null && files_copied=$((files_copied + 1))
+            cp -p "$target_dir/$file" "$safety_backup_dir/" 2>/dev/null && files_copied=$((files_copied + 1))
         fi
     done
-    
+
     # Копируем важные директории если они небольшие
     for dir in certs ssl certificates config configs custom scripts; do
         if [ -d "$target_dir/$dir" ]; then
             local dir_size=$(du -s "$target_dir/$dir" 2>/dev/null | cut -f1 || echo "999999")
             if [ "$dir_size" -lt 10240 ]; then  # меньше 10MB
-                cp -r "$target_dir/$dir" "$safety_backup_dir/" 2>/dev/null && files_copied=$((files_copied + 1))
+                cp -rp "$target_dir/$dir" "$safety_backup_dir/" 2>/dev/null && files_copied=$((files_copied + 1))
             fi
         fi
     done
-    
-    # Сохраняем информацию о safety backup
-    echo "$safety_backup_dir" > "/tmp/safety_backup_location_$$"
-    
+
     echo -e "\033[1;32m✅ Safety backup created ($files_copied items) at: $safety_backup_dir\033[0m"
     log_restore_operation "Safety Backup" "SUCCESS" "$files_copied items backed up to $safety_backup_dir"
     return 0
 }
 
-# Функция отката в случае неудачного восстановления
+# Откат БД к safety-дампу после неудачного восстановления.
+# Схема очищается целиком (частично импортированный бэкап не должен остаться),
+# затем импортируется полный дамп. $3=true — поднять все сервисы после отката.
 rollback_from_safety_backup() {
     local target_dir="$1"
     local app_name="$2"
-    
-    if [ ! -f "/tmp/safety_backup_location_$$" ]; then
-        echo -e "\033[1;31m❌ No safety backup location found for rollback\033[0m"
-        log_restore_operation "Rollback" "ERROR" "No safety backup location found"
+    local start_services="${3:-false}"
+    local safety_backup_dir="$RESTORE_SAFETY_BACKUP_DIR"
+    local dump="$safety_backup_dir/database_safety.sql"
+
+    echo -e "\033[38;5;250m📝 Rolling back database from safety backup...\033[0m"
+    log_restore_operation "Rollback" "STARTED" "Rolling back from ${safety_backup_dir:-<none>}"
+
+    if [ ! -f "$target_dir/docker-compose.yml" ]; then
+        echo -e "\033[1;31m❌ No docker-compose.yml in $target_dir, cannot roll back the database\033[0m"
+        log_restore_operation "Rollback" "ERROR" "No docker-compose.yml in $target_dir"
         return 1
     fi
-    
-    local safety_backup_dir=$(cat "/tmp/safety_backup_location_$$")
-    
-    if [ ! -d "$safety_backup_dir" ]; then
-        echo -e "\033[1;31m❌ Safety backup directory not found: $safety_backup_dir\033[0m"
-        log_restore_operation "Rollback" "ERROR" "Safety backup directory not found"
-        return 1
+
+    local rc=0
+    if [ -z "$safety_backup_dir" ] || [ ! -s "$dump" ]; then
+        echo -e "\033[1;33m⚠️  No database safety dump available, database left as is\033[0m"
+        log_restore_operation "Rollback" "WARNING" "No database safety dump available"
+        rc=1
+    else
+        (
+            cd "$target_dir" || exit 1
+            docker compose down >/dev/null 2>&1 || true
+
+            # The failed restore may have recreated the volume for another
+            # PostgreSQL major; the dump is the source of truth now
+            ensure_db_volume_pg_compatibility "$app_name" auto || exit 1
+
+            db_service=$(get_db_service_name)
+            db_container=$(resolve_db_container "$app_name")
+            restore_read_pg_creds "$target_dir/.env"
+
+            docker compose up -d "$db_service" >/dev/null 2>&1 || exit 1
+            restore_wait_pg_ready "$db_container" "$pg_user" 90 || exit 1
+
+            docker exec -e PGPASSWORD="$pg_pass" "$db_container" \
+                psql -U "$pg_user" -d "$pg_db" -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >/dev/null 2>&1 || exit 1
+            docker exec -i -e PGPASSWORD="$pg_pass" "$db_container" \
+                psql -U "$pg_user" -d "$pg_db" < "$dump" >/dev/null 2>&1 || exit 1
+        ) || rc=1
+
+        if [ "$rc" -eq 0 ]; then
+            echo -e "\033[1;32m✅ Database rolled back to the safety dump\033[0m"
+            log_restore_operation "Database Rollback" "SUCCESS" "Database restored from $dump"
+        else
+            echo -e "\033[1;31m❌ Database rollback failed\033[0m"
+            echo -e "\033[38;5;244m   Import it manually: $dump\033[0m"
+            log_restore_operation "Database Rollback" "ERROR" "Database rollback failed, dump: $dump"
+        fi
     fi
-    
-    echo -e "\033[38;5;250m📝 Rolling back from safety backup...\033[0m"
-    log_restore_operation "Rollback" "STARTED" "Rolling back from $safety_backup_dir"
-    
-    # Останавливаем сервисы
+
+    if [ "$start_services" = true ]; then
+        echo -e "\033[38;5;244m   Starting services...\033[0m"
+        (cd "$target_dir" && docker compose up -d) >/dev/null 2>&1 || \
+            echo -e "\033[1;33m⚠️  Failed to start services, check: cd $target_dir && docker compose up -d\033[0m"
+    else
+        (cd "$target_dir" && docker compose down) >/dev/null 2>&1 || true
+    fi
+
+    log_restore_operation "Rollback" "$([ "$rc" -eq 0 ] && echo SUCCESS || echo ERROR)" "Database rollback finished"
+    return "$rc"
+}
+
+# Возвращает предыдущую установку после неудачного полного восстановления:
+# восстановленное дерево откладывается в *.failed-restore-* (для диагностики),
+# старая директория возвращается на место, БД откатывается к safety-дампу.
+restore_full_rollback() {
+    local target_dir="$1"
+    local old_dir="$2"
+    local app_name="$3"
+    local services_were_running="$4"
+    local failed_dir="${target_dir}.failed-restore-$(date +%Y%m%d_%H%M%S)"
+
+    echo -e "\033[38;5;250m📝 Rolling back to the previous installation...\033[0m"
+    log_restore_operation "Rollback" "STARTED" "Restoring previous installation from ${old_dir:-<none>}"
+
     if [ -f "$target_dir/docker-compose.yml" ]; then
-        cd "$target_dir"
-        docker compose down 2>/dev/null
+        (cd "$target_dir" && docker compose down) >/dev/null 2>&1 || true
     fi
-    
-    # Восстанавливаем файлы из safety backup
-    local files_restored=0
-    for file in docker-compose.yml .env .env.subscription app-config.json backup-config.json config.json settings.yml remnawave.conf; do
-        if [ -f "$safety_backup_dir/$file" ]; then
-            cp "$safety_backup_dir/$file" "$target_dir/" 2>/dev/null && files_restored=$((files_restored + 1))
+
+    if [ -e "$target_dir" ]; then
+        if ! mv "$target_dir" "$failed_dir"; then
+            echo -e "\033[1;31m❌ Cannot move the failed restore out of the way: $target_dir\033[0m"
+            [ -n "$old_dir" ] && echo -e "\033[38;5;244m   Previous installation is kept at: $old_dir\033[0m"
+            log_restore_operation "Rollback" "ERROR" "Cannot move $target_dir aside"
+            return 1
         fi
-    done
-    
-    # Восстанавливаем директории
-    for dir in certs ssl certificates config configs custom scripts; do
-        if [ -d "$safety_backup_dir/$dir" ]; then
-            rm -rf "$target_dir/$dir" 2>/dev/null
-            cp -r "$safety_backup_dir/$dir" "$target_dir/" 2>/dev/null && files_restored=$((files_restored + 1))
-        fi
-    done
-    
-    # Восстанавливаем базу данных если есть
-    if [ -f "$safety_backup_dir/database_safety.sql" ] && [ -f "$target_dir/docker-compose.yml" ]; then
-        echo -e "\033[38;5;244m   Restoring database from safety backup...\033[0m"
-
-        cd "$target_dir"
-        local db_service
-        db_service=$(get_db_service_name)
-        docker compose up -d "$db_service" 2>/dev/null
-
-        # Читаем учетные данные БД (кастомный POSTGRES_USER не обязан быть "postgres")
-        local pg_user="postgres" pg_pass="postgres" pg_db="postgres" v
-        for env_src in "$safety_backup_dir/.env" "$target_dir/.env"; do
-            if [ -f "$env_src" ]; then
-                v=$(grep "^POSTGRES_USER=" "$env_src" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$v" ] && pg_user="$v"
-                v=$(grep "^POSTGRES_PASSWORD=" "$env_src" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$v" ] && pg_pass="$v"
-                v=$(grep "^POSTGRES_DB=" "$env_src" | head -1 | cut -d'=' -f2- | sed 's/^"//;s/"$//'); [ -n "$v" ] && pg_db="$v"
-                break
-            fi
-        done
-
-        # Ждем готовности БД
-        local attempts=0
-        while [ $attempts -lt 15 ]; do
-            if docker exec "${app_name}-db" pg_isready -U "$pg_user" >/dev/null 2>&1; then
-                break
-            fi
-            sleep 2
-            attempts=$((attempts + 1))
-        done
-
-        if [ $attempts -lt 15 ]; then
-            if docker exec -i -e PGPASSWORD="$pg_pass" "${app_name}-db" psql -U "$pg_user" -d "$pg_db" < "$safety_backup_dir/database_safety.sql" >/dev/null 2>&1; then
-                echo -e "\033[1;32m✅ Database rolled back successfully\033[0m"
-                log_restore_operation "Database Rollback" "SUCCESS" "Database restored from safety backup"
-            else
-                echo -e "\033[1;33m⚠️  Database rollback had issues\033[0m"
-                log_restore_operation "Database Rollback" "WARNING" "Database rollback had issues"
-            fi
-        fi
-        
-        docker compose down 2>/dev/null
+        echo -e "\033[38;5;244m   Failed restore kept for inspection: $failed_dir\033[0m"
     fi
-    
-    echo -e "\033[1;32m✅ Rollback completed ($files_restored items restored)\033[0m"
-    log_restore_operation "Rollback" "SUCCESS" "$files_restored items restored"
-    
-    # Очищаем временные файлы
-    rm -f "/tmp/safety_backup_location_$$"
-    
+
+    if [ -z "$old_dir" ] || [ ! -d "$old_dir" ]; then
+        echo -e "\033[38;5;244m   There was no previous installation to put back\033[0m"
+        log_restore_operation "Rollback" "INFO" "No previous installation existed"
+        return 0
+    fi
+
+    if ! mv "$old_dir" "$target_dir"; then
+        echo -e "\033[1;31m❌ Cannot move $old_dir back to $target_dir — move it back manually\033[0m"
+        log_restore_operation "Rollback" "ERROR" "Cannot move $old_dir back"
+        return 1
+    fi
+    echo -e "\033[1;32m✅ Previous installation directory restored: $target_dir\033[0m"
+
+    if [ -n "$RESTORE_SAFETY_BACKUP_DIR" ] && [ -s "$RESTORE_SAFETY_BACKUP_DIR/database_safety.sql" ]; then
+        rollback_from_safety_backup "$target_dir" "$app_name" "$services_were_running"
+        return $?
+    fi
+
+    if [ "$services_were_running" = true ]; then
+        (cd "$target_dir" && docker compose up -d) >/dev/null 2>&1 || true
+    fi
+    log_restore_operation "Rollback" "SUCCESS" "Previous installation restored"
     return 0
 }
 
@@ -3905,21 +4131,24 @@ restore_telegram_bots() {
     local bots_dir="$target_dir/telegram-bots"
     local success_count=0
     local failed_count=0
-    
+
     if [ ! -d "$bots_dir" ]; then
         return 0
     fi
-    
+
     echo -e "\033[38;5;244m   Searching for Telegram bot backups...\033[0m"
-    
+
     for bot_dir in "$bots_dir"/*; do
         if [ ! -d "$bot_dir" ]; then
             continue
         fi
-        
+
         local bot_name=$(basename "$bot_dir")
+        local bot_db_container="${bot_name}-db"
+        local bot_db_dump="$bot_dir/bot-database.sql.gz"
+        local bot_failed=false
         echo -e "\033[38;5;244m   Found bot: $bot_name\033[0m"
-        
+
         # Проверяем что контейнер бота существует
         if ! docker ps -a --format '{{.Names}}' | grep -q "^${bot_name}$"; then
             echo -e "\033[1;33m   ⚠️  Container $bot_name not found\033[0m"
@@ -3928,37 +4157,25 @@ restore_telegram_bots() {
             failed_count=$((failed_count + 1))
             continue
         fi
-        
-        # Проверяем наличие docker-compose.yml для определения метода остановки
-        local bot_compose_file="/opt/remnawave/telegram-bots/$bot_name/docker-compose.yml"
-        local use_compose_down=false
-        
-        if [ -f "$bot_compose_file" ]; then
-            use_compose_down=true
+
+        local has_db_container=false
+        if docker ps -a --format '{{.Names}}' | grep -q "^${bot_db_container}$"; then
+            has_db_container=true
         fi
 
-        # Предупреждение перед остановкой и удалением
+        # Предупреждение перед остановкой
         echo ""
         echo -e "\033[1;33m   ⚠️  ВНИМАНИЕ! Сейчас будут выполнены следующие действия:\033[0m"
         echo ""
-        if [ "$use_compose_down" = true ]; then
-            echo -e "\033[38;5;244m     1. Остановка всех контейнеров бота через docker compose down\033[0m"
-            echo -e "\033[38;5;244m        (это остановит: $bot_name и ${bot_name}-db)\033[0m"
-        else
-            echo -e "\033[38;5;244m     1. Принудительная остановка и удаление контейнеров:\033[0m"
-            echo -e "\033[38;5;244m        - $bot_name\033[0m"
-            echo -e "\033[38;5;244m        - ${bot_name}-db\033[0m"
-        fi
-        echo -e "\033[38;5;244m     2. Удаление существующих volumes:\033[0m"
-        echo -e "\033[38;5;244m        - ${bot_name}-data\033[0m"
-        echo -e "\033[38;5;244m        - ${bot_name}-db-data\033[0m"
-        echo -e "\033[38;5;244m     3. Восстановление данных из бэкапа\033[0m"
-        echo -e "\033[38;5;244m     4. Восстановление базы данных\033[0m"
-        echo -e "\033[38;5;244m     5. Запуск бота с восстановленными данными\033[0m"
+        echo -e "\033[38;5;244m     1. Остановка контейнеров: $bot_name$([ "$has_db_container" = true ] && echo " и $bot_db_container")\033[0m"
+        echo -e "\033[38;5;244m        (контейнеры и volumes не удаляются)\033[0m"
+        echo -e "\033[38;5;244m     2. Замена содержимого volumes бота данными из бэкапа\033[0m"
+        echo -e "\033[38;5;244m     3. Запуск БД бота и импорт дампа базы данных\033[0m"
+        echo -e "\033[38;5;244m     4. Запуск бота с восстановленными данными\033[0m"
         echo ""
         echo -e "\033[1;33m     Все текущие данные бота будут заменены данными из бэкапа!\033[0m"
         echo ""
-        
+
         read -p "   Продолжить восстановление бота $bot_name? (y/n): " confirm
         if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
             echo -e "\033[1;31m   ❌ Восстановление отменено пользователем\033[0m"
@@ -3967,128 +4184,76 @@ restore_telegram_bots() {
         fi
         echo ""
 
-        # Останавливаем и удаляем контейнеры бота
-        if [ "$use_compose_down" = true ]; then
-            echo -e "\033[38;5;244m   Останавливаем все контейнеры бота через docker compose down...\033[0m"
-            cd "/opt/remnawave/telegram-bots/$bot_name"
-            if docker compose down -v 2>/dev/null; then
-                echo -e "\033[38;5;244m   ✅ Контейнеры успешно остановлены через docker compose\033[0m"
-            else
-                echo -e "\033[1;33m   ⚠️  docker compose down не удался, используем принудительную остановку\033[0m"
-                use_compose_down=false
-            fi
-            cd - > /dev/null
-        fi
-        
-        # Если compose down не сработал или файл отсутствует - принудительная остановка
-        if [ "$use_compose_down" = false ]; then
-            echo -e "\033[38;5;244m   Принудительно останавливаем и удаляем контейнеры...\033[0m"
-            
-            # Останавливаем оба контейнера
-            for container in "$bot_name" "${bot_name}-db"; do
-                if docker ps -aq -f name="^${container}$" | grep -q .; then
-                    echo -e "\033[38;5;244m     Stopping $container...\033[0m"
-                    docker stop "$container" 2>/dev/null || true
-                    docker rm -f "$container" 2>/dev/null || true
-                fi
-            done
+        # Только останавливаем: `down -v` / `rm -f` удаляли контейнер и volume БД,
+        # после чего импорт дампа всегда пропускался
+        echo -e "\033[38;5;244m   Stopping bot containers...\033[0m"
+        docker stop "$bot_name" >/dev/null 2>&1 || true
+        if [ "$has_db_container" = true ]; then
+            docker stop "$bot_db_container" >/dev/null 2>&1 || true
         fi
 
-        # Дополнительная проверка - убедимся что контейнеры удалены
-        for container in "$bot_name" "${bot_name}-db"; do
-            if docker ps -aq -f name="^${container}$" | grep -q .; then
-                echo -e "\033[1;33m     ⚠️  Контейнер $container все еще существует, удаляем принудительно...\033[0m"
-                docker rm -f "$container" 2>/dev/null || true
-            fi
-        done
-        
-        # Восстанавливаем volumes если есть
+        # Восстанавливаем volumes если есть (содержимое заменяется внутри
+        # вспомогательного контейнера: volume остаётся подключённым к боту)
         if [ -d "$bot_dir/volumes" ]; then
             echo -e "\033[38;5;244m   Restoring volumes...\033[0m"
-            local volume_restored=false
-            
+
             for volume_archive in "$bot_dir/volumes"/*.tar.gz; do
                 if [ ! -f "$volume_archive" ]; then
                     continue
                 fi
-                
+
                 local volume_name=$(basename "$volume_archive" .tar.gz)
                 echo -e "\033[38;5;244m     Restoring volume: $volume_name\033[0m"
-                
-                # Удаляем старый volume
-                docker volume rm "$volume_name" 2>/dev/null || true
-                
-                # Создаем новый volume
-                docker volume create "$volume_name" >/dev/null 2>&1
-                
-                # Восстанавливаем данные
+
+                docker volume create "$volume_name" >/dev/null 2>&1 || true
                 if docker run --rm \
                     -v "$volume_name:/target" \
                     -v "$bot_dir/volumes:/source:ro" \
                     alpine \
-                    sh -c "cd /target && tar -xzf /source/$(basename "$volume_archive")" >/dev/null 2>&1; then
+                    sh -c 'find /target -mindepth 1 -delete && tar -xzf "/source/$1" -C /target' sh "$(basename "$volume_archive")" >/dev/null 2>&1; then
                     echo -e "\033[38;5;244m     ✅ Volume $volume_name restored\033[0m"
-                    volume_restored=true
                 else
                     echo -e "\033[1;31m     ❌ Failed to restore volume $volume_name\033[0m"
-                    failed_count=$((failed_count + 1))
+                    bot_failed=true
                 fi
             done
         fi
-        
-        # Восстанавливаем БД бота если есть дамп
-        local bot_db_dump="$bot_dir/bot-database.sql.gz"
-        local bot_db_container="${bot_name}-db"
-        
+
+        # Восстанавливаем БД бота: сначала поднимаем БД, потом импорт, потом бот
         if [ -f "$bot_db_dump" ]; then
-            echo -e "\033[38;5;244m   Found bot database dump, checking for DB container...\033[0m"
-            
-            if docker ps -a --format '{{.Names}}' | grep -q "^${bot_db_container}$"; then
-                echo -e "\033[38;5;244m   Restoring bot database...\033[0m"
-                
-                # Запускаем контейнер БД бота
-                docker start "$bot_db_container" >/dev/null 2>&1
-                
-                # Ждем готовности БД бота (используем существующую функцию)
-                echo -e "\033[38;5;244m   Waiting for bot DB to be ready...\033[0m"
-                local bot_db_wait=0
-                local bot_db_max_wait=30
-                
-                until [ "$(docker inspect --format='{{.State.Health.Status}}' "$bot_db_container" 2>/dev/null)" == "healthy" ]; do
-                    sleep 2
-                    echo -n "."
-                    bot_db_wait=$((bot_db_wait + 1))
-                    if [ $bot_db_wait -gt $bot_db_max_wait ]; then
-                        echo ""
-                        echo -e "\033[1;33m   ⚠️  Bot DB health check timeout, proceeding anyway...\033[0m"
-                        break
-                    fi
-                done
-                
-                if [ $bot_db_wait -le $bot_db_max_wait ]; then
-                    echo ""
-                    echo -e "\033[38;5;244m   ✓ Bot DB is healthy\033[0m"
-                fi
-                
-                # Восстанавливаем дамп
-                echo -e "\033[38;5;244m   Importing database dump...\033[0m"
-                if gunzip -c "$bot_db_dump" | docker exec -i "$bot_db_container" psql -U postgres -q >/dev/null 2>&1; then
-                    echo -e "\033[1;32m   ✓ Bot database restored successfully\033[0m"
+            if [ "$has_db_container" = true ]; then
+                echo -e "\033[38;5;244m   Starting bot database...\033[0m"
+                if ! docker start "$bot_db_container" >/dev/null 2>&1; then
+                    echo -e "\033[1;31m   ❌ Failed to start $bot_db_container, bot database not restored\033[0m"
+                    bot_failed=true
+                elif ! restore_wait_pg_ready "$bot_db_container" postgres 60; then
+                    echo -e "\033[1;31m   ❌ $bot_db_container is not accepting connections, bot database not restored\033[0m"
+                    bot_failed=true
                 else
-                    echo -e "\033[1;33m   ⚠️  Failed to restore bot database (bot may not work correctly)\033[0m"
+                    echo -e "\033[38;5;244m   Importing database dump...\033[0m"
+                    if gunzip -c "$bot_db_dump" | docker exec -i "$bot_db_container" psql -U postgres -q -d postgres >/dev/null 2>&1; then
+                        echo -e "\033[1;32m   ✓ Bot database restored successfully\033[0m"
+                    else
+                        echo -e "\033[1;31m   ❌ Failed to restore bot database (bot may not work correctly)\033[0m"
+                        bot_failed=true
+                    fi
                 fi
             else
                 echo -e "\033[1;33m   ⚠️  DB container $bot_db_container not found, skipping DB restore\033[0m"
+                echo -e "\033[38;5;244m      Dump kept at: $bot_db_dump\033[0m"
+                bot_failed=true
             fi
+        elif [ "$has_db_container" = true ]; then
+            docker start "$bot_db_container" >/dev/null 2>&1 || true
         fi
-        
+
         # Показываем информацию о переменных окружения
         if [ -f "$bot_dir/environment.json" ]; then
             echo -e "\033[38;5;244m   ℹ️  Environment variables backed up\033[0m"
             echo -e "\033[38;5;244m      Note: Environment cannot be auto-applied to existing container\033[0m"
             echo -e "\033[38;5;244m      If bot fails to start, recreate container with correct env\033[0m"
         fi
-        
+
         # Запускаем контейнер бота
         echo -e "\033[38;5;244m   Starting $bot_name...\033[0m"
         if docker start "$bot_name" >/dev/null 2>&1; then
@@ -4097,7 +4262,7 @@ restore_telegram_bots() {
                 echo -e "\033[38;5;244m   Waiting for bot to be healthy...\033[0m"
                 local bot_wait=0
                 local bot_max_wait=15
-                
+
                 until [ "$(docker inspect --format='{{.State.Health.Status}}' "$bot_name" 2>/dev/null)" == "healthy" ]; do
                     sleep 2
                     echo -n "."
@@ -4108,33 +4273,38 @@ restore_telegram_bots() {
                         break
                     fi
                 done
-                
+
                 if [ $bot_wait -le $bot_max_wait ]; then
                     echo ""
                 fi
             fi
-            
-            echo -e "\033[1;32m   ✅ Bot $bot_name restored and started\033[0m"
-            success_count=$((success_count + 1))
         else
             echo -e "\033[1;31m   ❌ Failed to start bot $bot_name\033[0m"
             echo -e "\033[38;5;244m      Check: docker logs $bot_name\033[0m"
-            failed_count=$((failed_count + 1))
+            bot_failed=true
         fi
-        
+
+        if [ "$bot_failed" = true ]; then
+            echo -e "\033[1;33m   ⚠️  Bot $bot_name restored with errors\033[0m"
+            failed_count=$((failed_count + 1))
+        else
+            echo -e "\033[1;32m   ✅ Bot $bot_name restored and started\033[0m"
+            success_count=$((success_count + 1))
+        fi
+
         echo
     done
-    
+
     # Итоговая статистика
     if [ $success_count -gt 0 ]; then
         echo -e "\033[1;32m   Summary: $success_count bot(s) restored successfully\033[0m"
     fi
-    
+
     if [ $failed_count -gt 0 ]; then
         echo -e "\033[1;33m   Warning: $failed_count bot(s) failed or skipped\033[0m"
         return 1
     fi
-    
+
     return 0
 }
 
@@ -4380,8 +4550,11 @@ schedule_create_backup_script() {
 #!/bin/bash
 
 # Backup Script Version - used for compatibility checking
-BACKUP_SCRIPT_VERSION="1.6.0"
+BACKUP_SCRIPT_VERSION="1.7.0"
 BACKUP_SCRIPT_DATE="$(date '+%Y-%m-%d')"
+
+# Archives, dumps and temp copies contain the DB and .env secrets: root-only
+umask 077
 
 # Читаем конфигурацию backup
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -4516,7 +4689,7 @@ fi
 APP_NAME=$(jq -r '.app_name // "remnawave"' "$CONFIG_FILE")
 APP_DIR="/opt/$APP_NAME"
 BACKUP_DIR="$APP_DIR/backups"
-TEMP_BACKUP_ROOT="/tmp/${APP_NAME}_backup"
+TEMP_BACKUP_ROOT=""  # per-run private dir, created below
 BACKUP_TYPE=$(jq -r '.backup_type // "sql_dump"' "$CONFIG_FILE")
 COMPRESS_ENABLED=$(jq -r '.compression.enabled // true' "$CONFIG_FILE")
 TELEGRAM_ENABLED=$(jq -r '.telegram.enabled // false' "$CONFIG_FILE")
@@ -4541,7 +4714,23 @@ fi
 
 # Создаем директории для бэкапов
 mkdir -p "$BACKUP_DIR"
-mkdir -p "$TEMP_BACKUP_ROOT"
+chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+
+# Один бэкап за раз: параллельные запуски (cron + ручной) делили общий
+# /tmp/<app>_backup и удаляли его друг у друга
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$BACKUP_DIR/.backup.lock"
+    if ! flock -n 9; then
+        log_message "ERROR: Another backup is already running (lock: $BACKUP_DIR/.backup.lock)"
+        exit 1
+    fi
+fi
+
+TEMP_BACKUP_ROOT=$(mktemp -d "/tmp/${APP_NAME}_backup.XXXXXX") || {
+    log_message "ERROR: Cannot create temporary directory"
+    exit 1
+}
+trap 'rm -rf "$TEMP_BACKUP_ROOT"' EXIT
 
 # Генерируем имя бэкапа
 timestamp=$(date +%Y%m%d_%H%M%S)
@@ -4823,9 +5012,10 @@ BOT_INFO_EOF
             
             # Бэкапим БД бота через pg_dumpall
             local bot_db_dump="$bot_backup_dir/bot-database.sql.gz"
-            if docker exec -t "$bot_db_container" pg_dumpall -c -U postgres 2>/dev/null | gzip -9 > "$bot_db_dump"; then
+            if ( set -o pipefail; docker exec "$bot_db_container" pg_dumpall -c -U postgres 2>/dev/null | gzip -9 > "$bot_db_dump" ); then
                 log_message "  ✓ Bot database backed up successfully"
             else
+                rm -f "$bot_db_dump"
                 log_message "  WARNING: Failed to backup bot database from $bot_db_container"
             fi
         fi
@@ -4968,6 +5158,9 @@ if [ "$BACKUP_TYPE" = "volume" ] || [ "$BACKUP_TYPE" = "both" ]; then
 set -e
 
 APP_NAME="__APP_NAME__"
+APP_DIR="/opt/$APP_NAME"
+DB_CONTAINER="${APP_NAME}-db"
+DB_VOLUME="${APP_NAME}-db-data"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "==================================="
@@ -4981,46 +5174,44 @@ if [ ! -d "$SCRIPT_DIR/database-volume" ]; then
     exit 1
 fi
 
-# Останавливаем контейнер
-echo "Stopping database container..."
-docker stop "${APP_NAME}-db" 2>/dev/null || true
-
-# Удаляем старый volume (с подтверждением)
-echo
-echo "WARNING: This will DELETE existing database!"
+# Удаляем старые данные (с подтверждением)
+echo "WARNING: This will DELETE the existing database in volume $DB_VOLUME!"
 read -p "Continue? [y/N]: " -n 1 -r
 echo
 if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     echo "Restore cancelled"
-    docker start "${APP_NAME}-db" 2>/dev/null || true
     exit 1
 fi
 
-echo "Removing old volume..."
-docker volume rm "${APP_NAME}-db-data" 2>/dev/null || true
+# Останавливаем панель целиком (никто не должен писать в БД), затем саму БД
+echo "Stopping services..."
+if [ -f "$APP_DIR/docker-compose.yml" ]; then
+    (cd "$APP_DIR" && docker compose stop) || true
+fi
+docker stop "$DB_CONTAINER" >/dev/null 2>&1 || true
+if [ "$(docker inspect --format '{{.State.Running}}' "$DB_CONTAINER" 2>/dev/null)" = "true" ]; then
+    echo "ERROR: $DB_CONTAINER is still running, refusing to overwrite its data"
+    exit 1
+fi
 
-# Создаем новый volume
-echo "Creating new volume..."
-docker volume create "${APP_NAME}-db-data"
-
-# Восстанавливаем данные
+# Заменяем содержимое volume внутри вспомогательного контейнера: остановленный
+# контейнер БД держит ссылку на volume, поэтому `docker volume rm` не сработал бы,
+# а копирование поверх старых файлов смешало бы два кластера
 echo "Restoring database volume..."
-docker run --rm \
-    -v "${APP_NAME}-db-data:/target" \
+docker volume create "$DB_VOLUME" >/dev/null
+if ! docker run --rm \
+    -v "$DB_VOLUME:/target" \
     -v "$SCRIPT_DIR/database-volume:/source:ro" \
     alpine \
-    sh -c "cd /target && cp -a /source/. ."
-
-if [ $? -eq 0 ]; then
-    echo "Volume restored successfully"
-else
-    echo "ERROR: Volume restore failed"
+    sh -c 'find /target -mindepth 1 -delete && cp -a /source/. /target/'; then
+    echo "ERROR: Volume restore failed — volume $DB_VOLUME may be incomplete"
     exit 1
 fi
+echo "Volume restored successfully"
 
 # Запускаем контейнер
 echo "Starting database container..."
-docker start "${APP_NAME}-db"
+docker start "$DB_CONTAINER"
 
 echo
 echo "Waiting for database to be ready (checking healthcheck)..."
@@ -5030,7 +5221,7 @@ wait_for_db_health() {
     local container_name="$1"
     local max_wait="${2:-60}"
     local wait_count=0
-    
+
     until [ "$(docker inspect --format='{{.State.Health.Status}}' "$container_name" 2>/dev/null)" == "healthy" ]; do
         sleep 2
         wait_count=$((wait_count + 1))
@@ -5041,12 +5232,17 @@ wait_for_db_health() {
     return 0
 }
 
-if wait_for_db_health "${APP_NAME}-db" 30; then
+if wait_for_db_health "$DB_CONTAINER" 30; then
     echo "✅ Database restored successfully!"
 else
     echo "⚠️  Database container started but healthcheck timeout"
-    echo "   Check logs: docker logs ${APP_NAME}-db"
-    echo "   Current status: $(docker inspect --format='{{.State.Health.Status}}' "${APP_NAME}-db" 2>/dev/null || echo 'unknown')"
+    echo "   Check logs: docker logs $DB_CONTAINER"
+    echo "   Current status: $(docker inspect --format='{{.State.Health.Status}}' "$DB_CONTAINER" 2>/dev/null || echo 'unknown')"
+fi
+
+if [ -f "$APP_DIR/docker-compose.yml" ]; then
+    echo "Starting all services..."
+    (cd "$APP_DIR" && docker compose up -d) || echo "⚠️  Failed to start services: cd $APP_DIR && docker compose up -d"
 fi
 
 # Восстановление Telegram ботов (если есть)
@@ -5056,52 +5252,40 @@ if [ -d "$SCRIPT_DIR/telegram-bots" ]; then
     echo "Restoring Telegram Bots"
     echo "==================================="
     echo
-    
+
     for bot_dir in "$SCRIPT_DIR/telegram-bots"/*; do
         if [ ! -d "$bot_dir" ]; then
             continue
         fi
-        
+
         bot_name=$(basename "$bot_dir")
+        bot_db_container="${bot_name}-db"
+        bot_db_dump="$bot_dir/bot-database.sql.gz"
         echo "Found bot: $bot_name"
-        
+
         # Проверяем что контейнер бота существует
         if ! docker ps -a --format '{{.Names}}' | grep -q "^${bot_name}$"; then
             echo "⚠️  Container $bot_name not found, skipping restore"
             echo "   Create container first using docker-compose"
             continue
         fi
-        
-        # Проверяем наличие docker-compose.yml для определения метода остановки
-        bot_compose_file="/opt/remnawave/telegram-bots/$bot_name/docker-compose.yml"
-        use_compose_down=false
-        
-        if [ -f "$bot_compose_file" ]; then
-            use_compose_down=true
+
+        has_db_container=false
+        if docker ps -a --format '{{.Names}}' | grep -q "^${bot_db_container}$"; then
+            has_db_container=true
         fi
 
-        # Предупреждение перед остановкой и удалением
         echo ""
         echo "⚠️  ВНИМАНИЕ! Сейчас будут выполнены следующие действия:"
         echo ""
-        if [ "$use_compose_down" = "true" ]; then
-            echo "  1. Остановка всех контейнеров бота через docker compose down"
-            echo "     (это остановит: $bot_name и ${bot_name}-db)"
-        else
-            echo "  1. Принудительная остановка и удаление контейнеров:"
-            echo "     - $bot_name"
-            echo "     - ${bot_name}-db"
-        fi
-        echo "  2. Удаление существующих volumes:"
-        echo "     - ${bot_name}-data"
-        echo "     - ${bot_name}-db-data"
-        echo "  3. Восстановление данных из бэкапа"
-        echo "  4. Восстановление базы данных"
-        echo "  5. Запуск бота с восстановленными данными"
+        echo "  1. Остановка контейнеров $bot_name и $bot_db_container (без удаления)"
+        echo "  2. Замена содержимого volumes бота данными из бэкапа"
+        echo "  3. Запуск БД бота и импорт дампа базы данных"
+        echo "  4. Запуск бота с восстановленными данными"
         echo ""
         echo "Все текущие данные бота будут заменены данными из бэкапа!"
         echo ""
-        
+
         read -p "Продолжить восстановление бота $bot_name? (y/n): " confirm
         if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
             echo "❌ Восстановление отменено пользователем"
@@ -5109,84 +5293,13 @@ if [ -d "$SCRIPT_DIR/telegram-bots" ]; then
         fi
         echo ""
 
-        # Останавливаем и удаляем контейнеры бота
-        if [ "$use_compose_down" = "true" ]; then
-            echo "  Останавливаем все контейнеры бота через docker compose down..."
-            cd "/opt/remnawave/telegram-bots/$bot_name"
-            if docker compose down -v 2>/dev/null; then
-                echo "  ✅ Контейнеры успешно остановлены через docker compose"
-            else
-                echo "  ⚠️  docker compose down не удался, используем принудительную остановку"
-                use_compose_down=false
-            fi
-            cd - > /dev/null
-        fi
-        
-        # Если compose down не сработал или файл отсутствует - принудительная остановка
-        if [ "$use_compose_down" = "false" ]; then
-            echo "  Принудительно останавливаем и удаляем контейнеры..."
-            
-            # Останавливаем оба контейнера
-            for container in "$bot_name" "${bot_name}-db"; do
-                if docker ps -aq -f name="^${container}$" | grep -q .; then
-                    echo "    Stopping $container..."
-                    docker stop "$container" 2>/dev/null || true
-                    docker rm -f "$container" 2>/dev/null || true
-                fi
-            done
+        # Только останавливаем: `down -v` / `rm -f` удаляли контейнер и volume БД
+        echo "  Stopping bot containers..."
+        docker stop "$bot_name" >/dev/null 2>&1 || true
+        if [ "$has_db_container" = "true" ]; then
+            docker stop "$bot_db_container" >/dev/null 2>&1 || true
         fi
 
-        # Дополнительная проверка - убедимся что контейнеры удалены
-        for container in "$bot_name" "${bot_name}-db"; do
-            if docker ps -aq -f name="^${container}$" | grep -q .; then
-                echo "    ⚠️  Контейнер $container все еще существует, удаляем принудительно..."
-                docker rm -f "$container" 2>/dev/null || true
-            fi
-        done
-        
-        # Восстанавливаем БД бота если есть дамп
-        bot_db_dump="$bot_dir/bot-database.sql.gz"
-        bot_db_container="${bot_name}-db"
-        
-        if [ -f "$bot_db_dump" ]; then
-            echo "  Found bot database dump"
-            
-            if docker ps -a --format '{{.Names}}' | grep -q "^${bot_db_container}$"; then
-                echo "  Restoring bot database..."
-                
-                # Запускаем контейнер БД бота
-                docker start "$bot_db_container" 2>/dev/null || true
-                
-                # Ждем готовности БД бота
-                echo "  Waiting for bot DB to be ready..."
-                bot_db_wait=0
-                bot_db_max_wait=30
-                
-                until [ "$(docker inspect --format='{{.State.Health.Status}}' "$bot_db_container" 2>/dev/null)" == "healthy" ]; do
-                    sleep 2
-                    bot_db_wait=$((bot_db_wait + 1))
-                    if [ $bot_db_wait -gt $bot_db_max_wait ]; then
-                        echo "  ⚠️  Bot DB health check timeout"
-                        break
-                    fi
-                done
-                
-                if [ $bot_db_wait -le $bot_db_max_wait ]; then
-                    echo "  ✓ Bot DB is healthy"
-                fi
-                
-                # Восстанавливаем дамп
-                echo "  Importing database dump..."
-                if gunzip -c "$bot_db_dump" | docker exec -i "$bot_db_container" psql -U postgres -q >/dev/null 2>&1; then
-                    echo "  ✅ Bot database restored"
-                else
-                    echo "  ⚠️  Failed to restore bot database"
-                fi
-            else
-                echo "  ⚠️  DB container $bot_db_container not found"
-            fi
-        fi
-        
         # Восстанавливаем volumes если есть
         if [ -d "$bot_dir/volumes" ]; then
             echo "  Restoring volumes..."
@@ -5194,62 +5307,65 @@ if [ -d "$SCRIPT_DIR/telegram-bots" ]; then
                 if [ ! -f "$volume_archive" ]; then
                     continue
                 fi
-                
+
                 volume_name=$(basename "$volume_archive" .tar.gz)
                 echo "    Restoring volume: $volume_name"
-                
-                # Удаляем старый volume
-                docker volume rm "$volume_name" 2>/dev/null || true
-                
-                # Создаем новый volume
-                docker volume create "$volume_name"
-                
-                # Восстанавливаем данные
-                docker run --rm \
+                docker volume create "$volume_name" >/dev/null 2>&1 || true
+                if docker run --rm \
                     -v "$volume_name:/target" \
                     -v "$bot_dir/volumes:/source:ro" \
                     alpine \
-                    sh -c "cd /target && tar -xzf /source/$(basename "$volume_archive")"
-                    
-                if [ $? -eq 0 ]; then
+                    sh -c 'find /target -mindepth 1 -delete && tar -xzf "/source/$1" -C /target' sh "$(basename "$volume_archive")"; then
                     echo "    ✅ Volume $volume_name restored"
                 else
                     echo "    ❌ Failed to restore volume $volume_name"
                 fi
             done
         fi
-        
+
+        # БД бота: сначала поднимаем, ждём готовности, потом импорт
+        if [ -f "$bot_db_dump" ]; then
+            if [ "$has_db_container" = "true" ]; then
+                echo "  Starting bot database..."
+                docker start "$bot_db_container" >/dev/null 2>&1 || true
+                bot_db_wait=0
+                until docker exec "$bot_db_container" pg_isready -U postgres >/dev/null 2>&1; do
+                    sleep 2
+                    bot_db_wait=$((bot_db_wait + 1))
+                    if [ $bot_db_wait -gt 30 ]; then
+                        break
+                    fi
+                done
+                echo "  Importing database dump..."
+                if gunzip -c "$bot_db_dump" | docker exec -i "$bot_db_container" psql -U postgres -q -d postgres >/dev/null 2>&1; then
+                    echo "  ✅ Bot database restored"
+                else
+                    echo "  ❌ Failed to restore bot database (dump: $bot_db_dump)"
+                fi
+            else
+                echo "  ⚠️  DB container $bot_db_container not found, dump kept at: $bot_db_dump"
+            fi
+        elif [ "$has_db_container" = "true" ]; then
+            docker start "$bot_db_container" >/dev/null 2>&1 || true
+        fi
+
         # Применяем переменные окружения (через docker inspect и update)
         if [ -f "$bot_dir/environment.json" ]; then
             echo "  ℹ️  Environment variables backed up (apply manually if needed)"
             echo "     File: $bot_dir/environment.json"
         fi
-        
+
         # Запускаем контейнер бота
         echo "  Starting $bot_name..."
-        if docker start "$bot_name" 2>/dev/null; then
-            # Ждем готовности бота если есть healthcheck
-            if docker inspect --format='{{.State.Health}}' "$bot_name" 2>/dev/null | grep -q "Status"; then
-                echo "  Waiting for bot to be healthy..."
-                bot_wait=0
-                bot_max_wait=15
-                
-                until [ "$(docker inspect --format='{{.State.Health.Status}}' "$bot_name" 2>/dev/null)" == "healthy" ]; do
-                    sleep 2
-                    bot_wait=$((bot_wait + 1))
-                    if [ $bot_wait -gt $bot_max_wait ]; then
-                        echo "  ⚠️  Bot health check timeout"
-                        break
-                    fi
-                done
-            fi
+        if docker start "$bot_name" >/dev/null 2>&1; then
+            echo "  ✅ Bot $bot_name restored"
+        else
+            echo "  ❌ Failed to start $bot_name (check: docker logs $bot_name)"
         fi
-        
-        echo "  ✅ Bot $bot_name restored"
     done
-    
+
     echo
-    echo "✅ All Telegram bots restored"
+    echo "Telegram bots processed"
 fi
 
 echo
@@ -5309,12 +5425,11 @@ sudo __APP_NAME__ up -d
 # Use provided restore script
 sudo bash restore-volume.sh
 
-# Or manually:
-docker stop __APP_NAME__-db
-docker volume rm __APP_NAME__-db-data
-docker volume create __APP_NAME__-db-data
-docker run --rm -v __APP_NAME__-db-data:/target -v $(pwd)/database-volume:/source:ro alpine sh -c "cd /target && cp -a /source/. ."
-docker start __APP_NAME__-db
+# Or manually (the old data is wiped inside the volume first — copying over it
+# would mix two PostgreSQL clusters):
+cd /opt/__APP_NAME__ && docker compose stop && cd -
+docker run --rm -v __APP_NAME__-db-data:/target -v $(pwd)/database-volume:/source:ro alpine sh -c "find /target -mindepth 1 -delete && cp -a /source/. /target/"
+cd /opt/__APP_NAME__ && docker compose up -d
 ```
 
 ### Both Types Available (backup_type: both)
@@ -5414,9 +5529,10 @@ else
 fi
 
 # Шаг 8: Отправка в Telegram (если включено)
-if [ "$TELEGRAM_ENABLED" = "true" ]; 
+telegram_failed=false
+if [ "$TELEGRAM_ENABLED" = "true" ];
     then    log_message "Step 8: Sending backup to Telegram..."
-    
+
     telegram_bot_token=$(jq -r '.telegram.bot_token' "$CONFIG_FILE")
     telegram_chat_id=$(jq -r '.telegram.chat_id' "$CONFIG_FILE")
     telegram_thread_id=$(jq -r '.telegram.thread_id' "$CONFIG_FILE")
@@ -5430,7 +5546,7 @@ if [ "$TELEGRAM_ENABLED" = "true" ];
             log_message "Using custom Telegram Bot API: $telegram_api_server"
         fi
     fi
-    
+
     # Читаем прокси из .env панели (если задан и раскомментирован)
     telegram_proxy=""
     if [ -f "$APP_DIR/.env" ]; then
@@ -5441,52 +5557,81 @@ if [ "$TELEGRAM_ENABLED" = "true" ];
             telegram_proxy=""
         fi
     fi
-    
-    # Формируем аргументы прокси для curl
-    curl_proxy_args=""
-    if [ -n "$telegram_proxy" ]; then
-        curl_proxy_args="--proxy $telegram_proxy"
-    fi
-    
+
+    # The bot token (in the URL) and proxy credentials go to curl through a
+    # config on stdin, never through argv where `ps` shows them to every user
+    tg_curl_config() {
+        local method="$1" v
+        v=$(printf '%s' "$telegram_api_server/bot$telegram_bot_token/$method" | sed 's/\\/\\\\/g; s/"/\\"/g')
+        printf 'url = "%s"\n' "$v"
+        if [ -n "$telegram_proxy" ]; then
+            v=$(printf '%s' "$telegram_proxy" | sed 's/\\/\\\\/g; s/"/\\"/g')
+            printf 'proxy = "%s"\n' "$v"
+        fi
+    }
+
+    # Captions are sent as HTML: values such as the hostname are escaped, so a
+    # '_' or '*' in them can no longer break Markdown parsing and the upload
+    html_escape() {
+        printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+    }
+
     if [ "$telegram_bot_token" != "null" ] && [ "$telegram_chat_id" != "null" ]; then
         # Отправляем информацию о бэкапе
-        backup_info="🤖 *Scheduled Backup Created*
+        backup_info="🤖 <b>Scheduled Backup Created</b>
 
-📦 *Name:* \`$backup_name\`
-📅 *Date:* $(date '+%Y-%m-%d %H:%M:%S')
-🔢 *Size:* $(du -sh "$final_backup_file" | cut -f1)
-🏷️ *Type:* Full System Backup
-📊 *Panel:* v$panel_version
-🖥️ *Server:* $(hostname)
-✅ *Status:* Success"
+📦 <b>Name:</b> <code>$(html_escape "$backup_name")</code>
+📅 <b>Date:</b> $(date '+%Y-%m-%d %H:%M:%S')
+🔢 <b>Size:</b> $(du -sh "$final_backup_file" | cut -f1)
+🏷️ <b>Type:</b> Full System Backup
+📊 <b>Panel:</b> v$(html_escape "$panel_version")
+🖥️ <b>Server:</b> $(html_escape "$(hostname)")
+✅ <b>Status:</b> Success"
           # Получаем размер файла в байтах
         file_size_bytes=$(stat -c%s "$final_backup_file" 2>/dev/null || stat -f%z "$final_backup_file" 2>/dev/null || echo "0")
         max_telegram_size=$((49 * 1024 * 1024))  # 49MB в байтах (безопасный лимит для Telegram)
-        
-        # Функция экранирования спецсимволов для MarkdownV2
-        escape_markdown_v2() {
-            local text="$1"
-            # Экранируем спецсимволы Telegram MarkdownV2: _ * [ ] ( ) ~ ` > # + - = | { } . !
-            echo "$text" | sed -e 's/\\_/\\\\_/g' \
-                              -e 's/\*/\\*/g' \
-                              -e 's/\[/\\[/g' \
-                              -e 's/\]/\\]/g' \
-                              -e 's/(/\\(/g' \
-                              -e 's/)/\\)/g' \
-                              -e 's/~/\\~/g' \
-                              -e 's/`/\\`/g' \
-                              -e 's/>/\\>/g' \
-                              -e 's/#/\\#/g' \
-                              -e 's/+/\\+/g' \
-                              -e 's/-/\\-/g' \
-                              -e 's/=/\\=/g' \
-                              -e 's/|/\\|/g' \
-                              -e 's/{/\\{/g' \
-                              -e 's/}/\\}/g' \
-                              -e 's/\./\\./g' \
-                              -e 's/!/\\!/g'
+
+        # Отправка запроса к Bot API; $1 = метод, остальное — поля формы
+        telegram_api_call() {
+            local method="$1"
+            shift
+            local max_time=30
+            [ "$method" = "sendDocument" ] && max_time=600
+
+            local response_file
+            response_file=$(mktemp)
+            local http_code rc=0
+            local thread_args=()
+            if [ -n "$telegram_thread_id" ] && [ "$telegram_thread_id" != "null" ]; then
+                thread_args=(--form-string "message_thread_id=$telegram_thread_id")
+            fi
+
+            http_code=$(tg_curl_config "$method" | curl -s --connect-timeout 20 --max-time "$max_time" -X POST -K - \
+                --form-string "chat_id=$telegram_chat_id" \
+                --form-string "parse_mode=HTML" \
+                "${thread_args[@]}" \
+                "$@" \
+                -o "$response_file" -w "%{http_code}" 2>/dev/null) || rc=$?
+
+            if [ "$rc" -ne 0 ]; then
+                log_message "ERROR: curl failed (exit $rc) when sending to Telegram"
+                rm -f "$response_file"
+                return 1
+            fi
+
+            if [ "${http_code:-0}" -ge 400 ] 2>/dev/null || ! jq -e '.ok == true' "$response_file" >/dev/null 2>&1; then
+                local desc
+                desc=$(jq -r '.description // empty' "$response_file" 2>/dev/null)
+                [ -z "$desc" ] && desc=$(head -c 500 "$response_file" 2>/dev/null)
+                log_message "ERROR: Telegram API error (HTTP $http_code): $desc"
+                rm -f "$response_file"
+                return 1
+            fi
+
+            rm -f "$response_file"
+            return 0
         }
-        
+
         # Функция отправки файла в Telegram
         send_telegram_file() {
             local file_path="$1"
@@ -5500,189 +5645,127 @@ if [ "$TELEGRAM_ENABLED" = "true" ];
 ${part_info}"
             fi
 
-            local response_file
-            response_file=$(mktemp)
-            local http_code
-
-            # Используем обычный Markdown вместо MarkdownV2 для совместимости
-            if [ -n "$telegram_thread_id" ] && [ "$telegram_thread_id" != "null" ]; then
-                http_code=$(curl -s --connect-timeout 20 --max-time 600 -X POST $curl_proxy_args "$telegram_api_server/bot$telegram_bot_token/sendDocument" \
-                    -F "chat_id=$telegram_chat_id" \
-                    -F "document=@$file_path" \
-                    -F "caption=$full_caption" \
-                    -F "parse_mode=Markdown" \
-                    -F "message_thread_id=$telegram_thread_id" \
-                    -o "$response_file" -w "%{http_code}" 2>/dev/null)
-            else
-                http_code=$(curl -s --connect-timeout 20 --max-time 600 -X POST $curl_proxy_args "$telegram_api_server/bot$telegram_bot_token/sendDocument" \
-                    -F "chat_id=$telegram_chat_id" \
-                    -F "document=@$file_path" \
-                    -F "caption=$full_caption" \
-                    -F "parse_mode=Markdown" \
-                    -o "$response_file" -w "%{http_code}" 2>/dev/null)
-            fi
-            local rc=$?
-
-            if [ "$rc" -ne 0 ]; then
-                log_message "ERROR: curl failed (exit $rc) when sending to Telegram"
-                rm -f "$response_file"
-                return 1
-            fi
-
-            if [ "${http_code:-0}" -ge 400 ] 2>/dev/null; then
-                local desc
-                desc=$(jq -r '.description // empty' "$response_file" 2>/dev/null)
-                [ -z "$desc" ] && desc=$(head -c 500 "$response_file" 2>/dev/null)
-                log_message "ERROR: Telegram API error (HTTP $http_code): $desc"
-                rm -f "$response_file"
-                return 1
-            fi
-
-            rm -f "$response_file"
-            return 0
+            telegram_api_call sendDocument -F "document=@$file_path" --form-string "caption=$full_caption"
         }
 
         # Функция отправки текстового сообщения
         send_telegram_message() {
-            local message="$1"
-
-            local response_file
-            response_file=$(mktemp)
-            local http_code
-
-            if [ -n "$telegram_thread_id" ] && [ "$telegram_thread_id" != "null" ]; then
-                http_code=$(curl -s --connect-timeout 20 --max-time 30 -X POST $curl_proxy_args "$telegram_api_server/bot$telegram_bot_token/sendMessage" \
-                    -F "chat_id=$telegram_chat_id" \
-                    -F "text=$message" \
-                    -F "parse_mode=Markdown" \
-                    -F "message_thread_id=$telegram_thread_id" \
-                    -o "$response_file" -w "%{http_code}" 2>/dev/null)
-            else
-                http_code=$(curl -s --connect-timeout 20 --max-time 30 -X POST $curl_proxy_args "$telegram_api_server/bot$telegram_bot_token/sendMessage" \
-                    -F "chat_id=$telegram_chat_id" \
-                    -F "text=$message" \
-                    -F "parse_mode=Markdown" \
-                    -o "$response_file" -w "%{http_code}" 2>/dev/null)
-            fi
-            local rc=$?
-
-            if [ "$rc" -ne 0 ]; then
-                log_message "ERROR: curl failed (exit $rc) when sending to Telegram"
-                rm -f "$response_file"
-                return 1
-            fi
-
-            if [ "${http_code:-0}" -ge 400 ] 2>/dev/null; then
-                local desc
-                desc=$(jq -r '.description // empty' "$response_file" 2>/dev/null)
-                [ -z "$desc" ] && desc=$(head -c 500 "$response_file" 2>/dev/null)
-                log_message "ERROR: Telegram API error (HTTP $http_code): $desc"
-                rm -f "$response_file"
-                return 1
-            fi
-
-            rm -f "$response_file"
-            return 0
+            telegram_api_call sendMessage --form-string "text=$1"
         }
-        
+
         # Несжатый бэкап — это директория, отправить её в Telegram нельзя
         if [ -d "$final_backup_file" ]; then
             log_message "Backup is an uncompressed directory — skipping Telegram file upload"
             no_file_msg="${backup_info}
 
-📁 *Backup is uncompressed (directory)* — file not sent.
+📁 <b>Backup is uncompressed (directory)</b> — file not sent.
 Enable compression to receive backup files in Telegram."
-            send_telegram_message "$no_file_msg" || true
+            send_telegram_message "$no_file_msg" || telegram_failed=true
         # Проверяем размер и отправляем
         elif [ "$file_size_bytes" -lt "$max_telegram_size" ] && [[ "$final_backup_file" =~ \.tar\.gz$ ]]; then
             # Файл помещается в одно сообщение
             log_message "Sending file via Telegram API: $(basename "$final_backup_file") ($(du -sh "$final_backup_file" | cut -f1))"
-            
+
             if send_telegram_file "$final_backup_file" "$backup_info" ""; then
                 log_message "File sent successfully to Telegram"
             else
                 log_message "ERROR: Failed to send file to Telegram"
+                telegram_failed=true
             fi
         else
             # Файл слишком большой - разбиваем на части
             log_message "File is too large for single Telegram message ($(du -sh "$final_backup_file" | cut -f1))"
             log_message "Splitting file into 49MB chunks..."
-            
+
             # Создаем временную директорию для частей
             split_dir="${TEMP_BACKUP_ROOT}/split_${timestamp}"
             mkdir -p "$split_dir"
-            
+
             # Разбиваем файл на части по 49MB
             cd "$split_dir"
             split -b 49M "$final_backup_file" "$(basename "$final_backup_file")."
-            
+
             # Получаем список частей
             parts=($(ls -1 "$(basename "$final_backup_file")".* 2>/dev/null | sort))
             total_parts=${#parts[@]}
-            
+
             if [ "$total_parts" -gt 0 ]; then
                 log_message "File split into $total_parts parts"
-                
+
                 # Отправляем информационное сообщение
                 split_info="${backup_info}
 
-📦 *File split into $total_parts parts*
+📦 <b>File split into $total_parts parts</b>
 ⚠️ Download all parts to restore backup"
-                
+
                 if send_telegram_message "$split_info"; then
                     log_message "Split information sent to Telegram"
+                else
+                    telegram_failed=true
                 fi
-                
+
                 # Отправляем каждую часть
                 part_num=1
+                parts_failed=0
                 for part_file in "${parts[@]}"; do
                     part_size=$(du -sh "$part_file" | cut -f1)
-                    part_info="📎 *Part ${part_num}/${total_parts}* | Size: ${part_size}"
-                    
+                    part_info="📎 <b>Part ${part_num}/${total_parts}</b> | Size: ${part_size}"
+
                     log_message "Sending part ${part_num}/${total_parts}: ${part_file} (${part_size})"
-                    
+
                     if send_telegram_file "$part_file" "" "$part_info"; then
                         log_message "Part ${part_num}/${total_parts} sent successfully"
                     else
                         log_message "ERROR: Failed to send part ${part_num}/${total_parts}"
+                        parts_failed=$((parts_failed + 1))
+                        telegram_failed=true
                     fi
-                    
+
                     part_num=$((part_num + 1))
-                    
+
                     # Небольшая задержка между отправками (чтобы не нарушить rate limits)
                     sleep 2
                 done
-                
-                # Отправляем завершающее сообщение
-                completion_msg="✅ *All $total_parts parts sent successfully*
+
+                if [ "$parts_failed" -eq 0 ]; then
+                    # Отправляем завершающее сообщение
+                    completion_msg="✅ <b>All $total_parts parts sent successfully</b>
 
 To restore, concatenate parts:
-\`\`\`
-cat $(basename "$final_backup_file").* > $(basename "$final_backup_file")
-\`\`\`"
-                
-                if send_telegram_message "$completion_msg"; then
-                    log_message "Completion message sent to Telegram"
+<pre>cat $(html_escape "$(basename "$final_backup_file")").* &gt; $(html_escape "$(basename "$final_backup_file")")</pre>"
+
+                    if send_telegram_message "$completion_msg"; then
+                        log_message "Completion message sent to Telegram"
+                    else
+                        telegram_failed=true
+                    fi
+                    log_message "All parts sent to Telegram"
+                else
+                    log_message "ERROR: $parts_failed of $total_parts parts failed to send"
                 fi
-                
-                log_message "All parts sent to Telegram successfully"
             else
                 log_message "ERROR: Failed to split file"
-                
+                telegram_failed=true
+
                 # Отправляем уведомление об ошибке
                 error_msg="${backup_info}
 
-⚠️ *File too large and failed to split*
+⚠️ <b>File too large and failed to split</b>
 Please download from server manually"
-                
-                send_telegram_message "$error_msg"
+
+                send_telegram_message "$error_msg" || true
             fi
-            
+
             # Очищаем временные файлы
+            cd /
             rm -rf "$split_dir" 2>/dev/null || true
         fi
-        
-        log_message "Backup sent to Telegram successfully"
+
+        if [ "$telegram_failed" = true ]; then
+            log_message "ERROR: Backup was NOT fully delivered to Telegram (local copy: $final_backup_file)"
+        else
+            log_message "Backup sent to Telegram successfully"
+        fi
     else
         log_message "WARNING: Telegram credentials not configured"
     fi
@@ -5709,11 +5792,16 @@ while IFS= read -r old_backup; do
 done < <(ls -1td "$BACKUP_DIR"/remnawave_scheduled_* 2>/dev/null)
 
 log_message "Old backups cleaned up ($removed_count removed)"
-log_message "Backup process completed successfully"
 
 # Очистка временной директории бэкапа
 log_message "Cleaning up temporary backup directory..."
 rm -rf "$TEMP_BACKUP_ROOT" 2>/dev/null || true
+
+if [ "$telegram_failed" = true ]; then
+    log_message "Backup created locally ($final_backup_file), but Telegram delivery FAILED"
+    exit 1
+fi
+log_message "Backup process completed successfully"
 
 BACKUP_SCRIPT_EOF
 
@@ -6424,10 +6512,27 @@ restore_from_backup() {
     local skip_install="$4"
     local force_restore="$5"
     local target_base_dir="${6:-/opt}"
-    
-    local target_dir="$target_base_dir/$target_app_name"
-    
-    
+
+    # Pin every path before anything runs: later steps cd into the install dir
+    # and stop services, so a relative --file must not change meaning midway
+    local backup_abs=""
+    if [ -z "$backup_file" ] || ! backup_abs=$(restore_abs_path "$backup_file") || [ ! -f "$backup_abs" ]; then
+        echo -e "\033[1;31m❌ Backup file not found: $backup_file\033[0m"
+        return 1
+    fi
+    backup_file="$backup_abs"
+
+    local target_dir
+    target_dir=$(restore_resolve_target_dir "$target_app_name" "$target_base_dir") || return 1
+    target_base_dir=$(dirname "$target_dir")
+
+    # Pre-restore archives, dumps and the restore log hold secrets: root-only.
+    # The log lives here and not in the install dir, which a full restore swaps out.
+    local safety_root="${RESTORE_SAFETY_DIR:-/opt/restore_backups}"
+    ( umask 077; mkdir -p "$safety_root" ) 2>/dev/null && chmod 700 "$safety_root" 2>/dev/null
+    RESTORE_LOG_FILE="$safety_root/${target_app_name}_restore.log"
+    RESTORE_SAFETY_BACKUP_DIR=""
+
     if ! check_system_requirements_for_restore; then
         echo -e "\033[1;31m❌ System requirements check failed!\033[0m"
         echo -e "\033[38;5;244m   Please resolve the issues above before continuing\033[0m"
@@ -6483,8 +6588,8 @@ restore_from_backup() {
     if [ "$backup_type" = "archive" ]; then
         echo -e "\033[38;5;244m   Analyzing backup content...\033[0m"
         
-        local temp_analysis_dir="/tmp/backup_analysis_$$"
-        mkdir -p "$temp_analysis_dir"
+        local temp_analysis_dir
+        temp_analysis_dir=$(mktemp -d)
         
         # Извлекаем только метаданные для анализа
         tar -xzf "$backup_file" -C "$temp_analysis_dir" --wildcards "*/backup-metadata.json" 2>/dev/null || true
@@ -6606,27 +6711,49 @@ restore_from_backup() {
     if [ "$backup_needed" = true ]; then
         echo -e "\033[38;5;250m📝 Step 1:\033[0m Creating safety backup..."
         
-        local safety_backup_dir="/opt/restore_backups"
+        local safety_backup_dir="$safety_root"
         local safety_backup_name="${target_app_name}_pre_restore_$(date +%Y%m%d_%H%M%S)"
-        
-        mkdir -p "$safety_backup_dir"
-        
-        if tar -czf "$safety_backup_dir/${safety_backup_name}.tar.gz" -C "$(dirname "$target_dir")" "$(basename "$target_dir")" 2>/dev/null; then
+
+        if ( umask 077; tar -czf "$safety_backup_dir/${safety_backup_name}.tar.gz" -C "$(dirname "$target_dir")" "$(basename "$target_dir")" ) 2>/dev/null; then
             echo -e "\033[1;32m✅ Safety backup created: $safety_backup_dir/${safety_backup_name}.tar.gz\033[0m"
+            log_restore_operation "Pre-restore Archive" "SUCCESS" "$safety_backup_dir/${safety_backup_name}.tar.gz"
         else
-            echo -e "\033[1;33m⚠️  Safety backup failed, but continuing...\033[0m"
+            rm -f "$safety_backup_dir/${safety_backup_name}.tar.gz"
+            echo -e "\033[1;31m❌ Could not archive the current installation to $safety_backup_dir\033[0m"
+            echo -e "\033[38;5;244m   Check free space and permissions. Nothing has been changed.\033[0m"
+            log_restore_operation "Pre-restore Archive" "ERROR" "tar of $target_dir failed"
+            return 1
         fi
     fi
-    
+
     # Шаг 2: Обработка в зависимости от типа восстановления
+    local restore_rc=0
     if [ "$database_only" = false ] && [ "$backup_type" = "archive" ]; then
         # Полное восстановление из архива
-        restore_full_from_archive "$backup_file" "$target_dir" "$target_app_name" "$original_app_name" "$skip_install"
+        restore_full_from_archive "$backup_file" "$target_dir" "$target_app_name" "$original_app_name" "$skip_install" || restore_rc=$?
     elif [ "$database_only" = true ]; then
         # Восстановление только БД
-        restore_database_only "$backup_file" "$backup_type" "$target_dir" "$target_app_name"
+        restore_database_only "$backup_file" "$backup_type" "$target_dir" "$target_app_name" || restore_rc=$?
     fi
-    
+
+    if [ "$restore_rc" -ne 0 ]; then
+        echo
+        echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 50))\033[0m"
+        echo -e "\033[1;31m❌ Restore was not completed\033[0m"
+        echo
+        printf "   \033[38;5;15m%-20s\033[0m \033[38;5;250m%s\033[0m\n" "Backup file:" "$backup_file"
+        printf "   \033[38;5;15m%-20s\033[0m \033[38;5;250m%s\033[0m\n" "Target directory:" "$target_dir"
+        if [ -n "$RESTORE_SAFETY_BACKUP_DIR" ] && [ -s "$RESTORE_SAFETY_BACKUP_DIR/database_safety.sql" ]; then
+            printf "   \033[38;5;15m%-20s\033[0m \033[38;5;250m%s\033[0m\n" "Database dump:" "$RESTORE_SAFETY_BACKUP_DIR/database_safety.sql"
+        fi
+        if [ "$backup_needed" = true ]; then
+            printf "   \033[38;5;15m%-20s\033[0m \033[38;5;250m%s\033[0m\n" "Pre-restore archive:" "$safety_root/${safety_backup_name}.tar.gz"
+        fi
+        printf "   \033[38;5;15m%-20s\033[0m \033[38;5;250m%s\033[0m\n" "Restore log:" "$RESTORE_LOG_FILE"
+        echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 50))\033[0m"
+        return "$restore_rc"
+    fi
+
     echo
     echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 50))\033[0m"
     echo -e "\033[1;37m🎉 Restore Completed!\033[0m"
@@ -6653,7 +6780,11 @@ restore_from_backup() {
     echo -e "\033[38;5;244m   • Check status: sudo $target_app_name status\033[0m"
     echo -e "\033[38;5;244m   • View logs: sudo $target_app_name logs\033[0m"
     echo -e "\033[38;5;244m   • Health check: sudo $target_app_name health\033[0m"
+    if [ -n "$RESTORE_SAFETY_BACKUP_DIR" ] && [ -s "$RESTORE_SAFETY_BACKUP_DIR/database_safety.sql" ]; then
+        echo -e "\033[38;5;244m   • Previous database kept at: $RESTORE_SAFETY_BACKUP_DIR/database_safety.sql\033[0m"
+    fi
     echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 50))\033[0m"
+    return 0
 }
 
 restore_full_from_archive() {
@@ -6662,9 +6793,18 @@ restore_full_from_archive() {
     local target_app_name="$3"
     local original_app_name="$4"
     local skip_install="$5"
-    
+
+    # The backup is extracted and validated in a staging dir next to the target
+    # (same filesystem, so the final swap is a rename). The running install is
+    # only stopped once a verified replacement exists, and it is moved aside —
+    # never deleted — until the restore has succeeded.
+    local restore_ts
+    restore_ts=$(date +%Y%m%d_%H%M%S)
+    local work_dir="${target_dir}.restore-work.$$"
+    local old_dir="${target_dir}.pre-restore-${restore_ts}"
+
     log_restore_operation "Full Restore" "STARTED" "File: $backup_file, Target: $target_dir, App: $target_app_name"
-    
+
     # Step 0: Проверка системных ресурсов
     echo -e "\033[38;5;250m📝 Step 0:\033[0m Checking system resources..."
     if ! check_system_resources "$backup_file" "$target_dir"; then
@@ -6672,69 +6812,33 @@ restore_full_from_archive() {
         return 1
     fi
     log_restore_operation "Resource Check" "SUCCESS" "System resources verified"
-    
-    # Step 1: Создание safety backup
-    echo -e "\033[38;5;250m📝 Step 1:\033[0m Creating safety backup..."
-    local backup_parent_dir="$(dirname "$target_dir")/backups"
-    mkdir -p "$backup_parent_dir"
-    
-    if ! create_safety_backup "$target_dir" "$target_app_name" "$backup_parent_dir"; then
-        echo -e "\033[1;33m⚠️  Failed to create safety backup, continuing with caution...\033[0m"
-        log_restore_operation "Safety Backup" "WARNING" "Failed to create safety backup"
-    else
-        log_restore_operation "Safety Backup" "SUCCESS" "Safety backup created"
-    fi
-    
-    # Step 2: Остановка существующих сервисов
-    local services_were_running=false
-    if [ -f "$target_dir/docker-compose.yml" ]; then
-        echo -e "\033[38;5;250m📝 Step 2:\033[0m Stopping existing services..."
-        
-        cd "$target_dir"
-        if docker compose ps -q | grep -q .; then
-            services_were_running=true
-            if docker compose down 2>/dev/null; then
-                echo -e "\033[1;32m✅ Services stopped\033[0m"
-                log_restore_operation "Service Shutdown" "SUCCESS" "All services stopped"
-            else
-                echo -e "\033[1;33m⚠️  Failed to stop services, continuing...\033[0m"
-                log_restore_operation "Service Shutdown" "WARNING" "Failed to stop some services"
-            fi
-        else
-            echo -e "\033[38;5;244m   No running services found\033[0m"
-            log_restore_operation "Service Shutdown" "INFO" "No running services found"
-        fi
-    fi
-    
-    # Step 3: Извлечение архива
-    echo -e "\033[38;5;250m📝 Step 3:\033[0m Extracting backup to target directory..."
-    
-    # Предварительная валидация архива
-    echo -e "\033[38;5;244m   Validating backup archive...\033[0m"
-    
+
+    # Step 1: Проверка архива
+    echo -e "\033[38;5;250m📝 Step 1:\033[0m Validating backup archive..."
+
     # Проверка 1: Файл существует
     if [ ! -f "$backup_file" ]; then
         echo -e "\033[1;31m❌ Backup file does not exist: $backup_file\033[0m"
         log_restore_operation "Archive Validation" "ERROR" "Backup file not found: $backup_file"
         return 1
     fi
-    
+
     # Проверка 2: Файл читаемый
     if [ ! -r "$backup_file" ]; then
         echo -e "\033[1;31m❌ Backup file is not readable: $backup_file\033[0m"
         log_restore_operation "Archive Validation" "ERROR" "Backup file not readable"
         return 1
     fi
-    
+
     # Проверка 3: Размер файла > 0
-    local file_size=$(stat -f%z "$backup_file" 2>/dev/null || stat -c%s "$backup_file" 2>/dev/null)
+    local file_size=$(stat -c%s "$backup_file" 2>/dev/null || stat -f%z "$backup_file" 2>/dev/null)
     if [ -z "$file_size" ] || [ "$file_size" -eq 0 ]; then
         echo -e "\033[1;31m❌ Backup file is empty or size cannot be determined\033[0m"
         log_restore_operation "Archive Validation" "ERROR" "Backup file is empty"
         return 1
     fi
     echo -e "\033[38;5;244m   Archive size: $(numfmt --to=iec-i --suffix=B $file_size 2>/dev/null || echo "${file_size} bytes")\033[0m"
-    
+
     # Проверка 4: Валидный tar.gz архив
     if ! tar -tzf "$backup_file" >/dev/null 2>&1; then
         echo -e "\033[1;31m❌ Backup file is not a valid tar.gz archive or is corrupted!\033[0m"
@@ -6743,111 +6847,42 @@ restore_full_from_archive() {
         return 1
     fi
     echo -e "\033[38;5;244m   ✅ Archive validation passed\033[0m"
-    
-    # Проверка 5: Достаточно места на диске
-    local available_space=$(df "$(dirname "$target_dir")" | awk 'NR==2 {print $4}')
+
+    # Проверка 5: Достаточно места там, куда идёт распаковка (staging рядом с target)
+    mkdir -p "$(dirname "$target_dir")"
+    local available_space=$(df -Pk "$(dirname "$target_dir")" 2>/dev/null | awk 'NR==2 {print $4}')
     local required_space=$((file_size * 3 / 1024))  # Примерно 3x размера архива
-    if [ "$available_space" -lt "$required_space" ]; then
+    if [ -n "$available_space" ] && [ "$available_space" -lt "$required_space" ]; then
         echo -e "\033[1;31m❌ Insufficient disk space!\033[0m"
         echo -e "\033[38;5;244m   Required: ~$(numfmt --to=iec-i --suffix=B $((required_space * 1024)) 2>/dev/null || echo "${required_space}KB")\033[0m"
         echo -e "\033[38;5;244m   Available: $(numfmt --to=iec-i --suffix=B $((available_space * 1024)) 2>/dev/null || echo "${available_space}KB")\033[0m"
         log_restore_operation "Archive Validation" "ERROR" "Insufficient disk space"
         return 1
     fi
-    
+
     log_restore_operation "Archive Validation" "SUCCESS" "Archive validated successfully"
-    
-    # КРИТИЧЕСКИ ВАЖНО: Копируем backup file в безопасное место ПЕРЕД удалением target_dir
-    # Проблема: если backup_file находится внутри target_dir (например /opt/remnawave/backups/),
-    # он будет удален вместе с target_dir
-    local safe_backup_file="$backup_file"
-    local temp_backup_copy=""
-    
-    if [[ "$backup_file" == "$target_dir"* ]]; then
-        echo -e "\033[38;5;244m   Backup is inside target directory, creating temporary copy...\033[0m"
-        temp_backup_copy="/tmp/restore_backup_$(date +%s)_$(basename "$backup_file")"
-        
-        if cp "$backup_file" "$temp_backup_copy"; then
-            safe_backup_file="$temp_backup_copy"
-            backup_file="$temp_backup_copy"  # Обновляем переменную для использования далее
-            echo -e "\033[38;5;244m   ✅ Temporary copy created: $temp_backup_copy\033[0m"
-            log_restore_operation "Backup Safety" "SUCCESS" "Created temporary backup copy"
-        else
-            echo -e "\033[1;31m❌ Failed to create temporary backup copy!\033[0m"
-            log_restore_operation "Backup Safety" "ERROR" "Failed to create temporary copy"
-            return 1
-        fi
+
+    # Step 2: Извлечение архива в staging-директорию (текущая установка не тронута)
+    echo -e "\033[38;5;250m📝 Step 2:\033[0m Extracting backup into a staging directory..."
+    rm -rf "$work_dir"
+    if ! ( umask 077; mkdir -p "$work_dir/extract" ); then
+        echo -e "\033[1;31m❌ Cannot create staging directory: $work_dir\033[0m"
+        log_restore_operation "Archive Extraction" "ERROR" "Cannot create $work_dir"
+        return 1
     fi
-    
-    # Удаляем старую директорию если нужно
-    if [ -d "$target_dir" ]; then
-        rm -rf "$target_dir"
-    fi
-    
-    # Создаем родительскую директорию
-    mkdir -p "$(dirname "$target_dir")"
-    
-    # Извлекаем архив
-    echo -e "\033[38;5;244m   Extracting archive...\033[0m"
-    local temp_extract_dir="/tmp/restore_extract_$$"
-    mkdir -p "$temp_extract_dir"
-    
-    # Извлекаем с показом реальных ошибок
-    local tar_error_log="/tmp/tar_error_$$"
-    if tar -xzf "$backup_file" -C "$temp_extract_dir" 2>"$tar_error_log"; then
-        # Находим директорию с бэкапом
-        local backup_content=$(ls "$temp_extract_dir")
-        local backup_dir_name=$(echo "$backup_content" | head -1)
-        
-        if [ -d "$temp_extract_dir/$backup_dir_name" ]; then
-            # Проверяем структуру - новый unified формат или старый с app/
-            if [ -f "$temp_extract_dir/$backup_dir_name/docker-compose.yml" ]; then
-                # НОВЫЙ ФОРМАТ: файлы приложения в корне бэкапа
-                mv "$temp_extract_dir/$backup_dir_name" "$target_dir"
-                echo -e "\033[1;32m✅ Backup extracted successfully (unified format)\033[0m"
-                log_restore_operation "Archive Extraction" "SUCCESS" "Unified format backup extracted"
-            elif [ -d "$temp_extract_dir/$backup_dir_name/app" ]; then
-                # СТАРЫЙ ФОРМАТ: приложение в поддиректории app
-                mv "$temp_extract_dir/$backup_dir_name/app" "$target_dir"
-                
-                # Копируем database.sql в target_dir для последующего использования
-                if [ -f "$temp_extract_dir/$backup_dir_name/database.sql" ]; then
-                    cp "$temp_extract_dir/$backup_dir_name/database.sql" "$target_dir/"
-                fi
-                
-                # Сохраняем скрипт установки
-                if [ -f "$temp_extract_dir/$backup_dir_name/install-script.sh" ]; then
-                    cp "$temp_extract_dir/$backup_dir_name/install-script.sh" "/tmp/restore_script_$$"
-                fi
-                
-                echo -e "\033[1;32m✅ Backup extracted successfully (legacy format)\033[0m"
-                log_restore_operation "Archive Extraction" "SUCCESS" "Legacy format backup extracted"
-            else
-                # Очень старый формат - вся директория является приложением
-                mv "$temp_extract_dir/$backup_dir_name" "$target_dir"
-                echo -e "\033[1;32m✅ Backup extracted successfully (very old format)\033[0m"
-                log_restore_operation "Archive Extraction" "SUCCESS" "Very old format backup extracted"
-            fi
-        else
-            echo -e "\033[1;31m❌ Unexpected backup structure!\033[0m"
-            echo -e "\033[38;5;244m   Expected directory not found in archive\033[0m"
-            log_restore_operation "Archive Extraction" "ERROR" "Unexpected backup structure"
-            rm -rf "$temp_extract_dir"
-            rm -f "$tar_error_log"
-            return 1
-        fi
-    else
+
+    local tar_error_log="$work_dir/tar-errors.log"
+    if ! tar -xzf "$backup_file" -C "$work_dir/extract" 2>"$tar_error_log"; then
         # Показываем детальную ошибку tar
         echo -e "\033[1;31m❌ Failed to extract backup archive!\033[0m"
         echo -e "\033[38;5;244m   File: $backup_file\033[0m"
-        
+
         # Формируем полный текст ошибки для лога (все строки через точку с запятой)
         local full_error_text=""
         if [ -s "$tar_error_log" ]; then
             echo -e "\033[1;33m   Error details:\033[0m"
             while IFS= read -r line; do
                 echo -e "\033[38;5;244m   $line\033[0m"
-                # Добавляем строку в полный текст ошибки
                 if [ -z "$full_error_text" ]; then
                     full_error_text="$line"
                 else
@@ -6857,94 +6892,102 @@ restore_full_from_archive() {
         else
             full_error_text="No error details available"
         fi
-        
+
         echo -e "\033[38;5;244m   Possible causes:\033[0m"
         echo -e "\033[38;5;244m   - Archive is corrupted\033[0m"
         echo -e "\033[38;5;244m   - Archive was not created properly\033[0m"
-        echo -e "\033[38;5;244m   - Insufficient permissions\033[0m"
+        echo -e "\033[38;5;244m   - Insufficient permissions or disk space\033[0m"
         echo -e "\033[38;5;244m   - Disk I/O error\033[0m"
-        
-        # Логируем с полным текстом ошибки
+        echo -e "\033[38;5;244m   The current installation was not touched.\033[0m"
+
         log_restore_operation "Archive Extraction" "ERROR" "Failed to extract tar archive: $full_error_text"
-        rm -rf "$temp_extract_dir"
-        rm -f "$tar_error_log"
+        rm -rf "$work_dir"
         return 1
     fi
-    
-    rm -rf "$temp_extract_dir"
-    rm -f "$tar_error_log"
-    
-    # Step 4: Проверка совместимости версий (если есть метаданные)
-    if [ -f "$target_dir/backup-metadata.json" ]; then
-        echo -e "\033[38;5;250m📝 Step 4a:\033[0m Checking version compatibility..."
-        check_version_compatibility "$target_dir/backup-metadata.json"
-    fi
-    
-    # Step 4: Валидация извлеченного бэкапа
-    echo -e "\033[38;5;250m📝 Step 4:\033[0m Validating extracted backup..."
-    
-    # Отладочная информация для диагностики
-    if [ -f "$target_dir/docker-compose.yml" ]; then
-        echo -e "\033[38;5;244m   Debug: docker-compose.yml found, checking structure...\033[0m"
-        
-        # Показываем первые 20 строк для диагностики
-        if [ "${DEBUG_RESTORE:-false}" = "true" ]; then
-            echo -e "\033[38;5;244m   First 20 lines of docker-compose.yml:\033[0m"
-            head -20 "$target_dir/docker-compose.yml" | sed 's/^/     /' 2>/dev/null || true
+
+    # Находим директорию с бэкапом и определяем формат
+    local backup_dir_name
+    backup_dir_name=$(ls "$work_dir/extract" | head -1)
+    local backup_root="$work_dir/extract/$backup_dir_name"
+    local stage_dir=""
+    local install_script_from_backup=""
+
+    if [ -z "$backup_dir_name" ] || [ ! -d "$backup_root" ]; then
+        echo -e "\033[1;31m❌ Unexpected backup structure!\033[0m"
+        echo -e "\033[38;5;244m   Expected directory not found in archive. The current installation was not touched.\033[0m"
+        log_restore_operation "Archive Extraction" "ERROR" "Unexpected backup structure"
+        rm -rf "$work_dir"
+        return 1
+    elif [ -f "$backup_root/docker-compose.yml" ]; then
+        # НОВЫЙ ФОРМАТ: файлы приложения в корне бэкапа
+        stage_dir="$backup_root"
+        echo -e "\033[1;32m✅ Backup extracted successfully (unified format)\033[0m"
+        log_restore_operation "Archive Extraction" "SUCCESS" "Unified format backup extracted"
+    elif [ -d "$backup_root/app" ]; then
+        # СТАРЫЙ ФОРМАТ: приложение в поддиректории app
+        stage_dir="$backup_root/app"
+        if [ -f "$backup_root/database.sql" ]; then
+            cp -p "$backup_root/database.sql" "$stage_dir/"
         fi
-    fi
-    
-    if ! validate_extracted_backup "$target_dir" "full" "$target_app_name"; then
-        echo -e "\033[1;31m❌ Backup validation failed! Rolling back...\033[0m"
-        log_restore_operation "Backup Validation" "ERROR" "Validation failed, initiating rollback"
-        rollback_from_safety_backup "$target_dir" "$target_app_name"
-        return 1
+        if [ -f "$backup_root/install-script.sh" ]; then
+            install_script_from_backup="$work_dir/install-script.sh"
+            cp -p "$backup_root/install-script.sh" "$install_script_from_backup"
+        fi
+        echo -e "\033[1;32m✅ Backup extracted successfully (legacy format)\033[0m"
+        log_restore_operation "Archive Extraction" "SUCCESS" "Legacy format backup extracted"
     else
-        log_restore_operation "Backup Validation" "SUCCESS" "Extracted backup validated"
+        # Очень старый формат - вся директория является приложением
+        stage_dir="$backup_root"
+        echo -e "\033[1;32m✅ Backup extracted successfully (very old format)\033[0m"
+        log_restore_operation "Archive Extraction" "SUCCESS" "Very old format backup extracted"
     fi
-    
-    # Step 5: Установка управляющего скрипта
-    if [ "$skip_install" = false ]; then
-        echo -e "\033[38;5;250m📝 Step 5:\033[0m Installing management script..."
-        
-        local script_source=""
-        
-        # Ищем скрипт в порядке приоритета
-        if [ -f "/tmp/restore_script_$$" ]; then
-            script_source="/tmp/restore_script_$$"
-            echo -e "\033[38;5;244m   Using script from backup\033[0m"
-        elif [ -f "$target_dir/install-script.sh" ]; then
-            script_source="$target_dir/install-script.sh"
-            echo -e "\033[38;5;244m   Using script from extracted files\033[0m"
-        elif [ -f "/usr/local/bin/$APP_NAME" ]; then
-            script_source="/usr/local/bin/$APP_NAME"
-            echo -e "\033[38;5;244m   Using current system script\033[0m"
+
+    # Volume-бэкап (backup_type: volume) содержит сырую копию каталога PostgreSQL,
+    # а не SQL-дамп — автоматический restore его импортировать не умеет
+    if [ -d "$backup_root/database-volume" ] || [ -d "$stage_dir/database-volume" ]; then
+        if [ -z "$(find "$stage_dir" -maxdepth 1 -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.sql.bz2' -o -name '*.sql.xz' \) 2>/dev/null | head -1)" ]; then
+            echo -e "\033[1;31m❌ This backup has no SQL dump: the database was saved as a raw volume copy (backup_type: volume)\033[0m"
+            echo -e "\033[38;5;244m   Restore it with the script shipped inside the backup:\033[0m"
+            echo -e "\033[38;5;15m   tar -xzf $backup_file -C /root && sudo bash /root/$backup_dir_name/restore-volume.sh\033[0m"
+            echo -e "\033[38;5;244m   (or switch the schedule to 'sql_dump'/'both' for backups this command can restore)\033[0m"
+            echo -e "\033[38;5;244m   The current installation was not touched.\033[0m"
+            log_restore_operation "Archive Extraction" "ERROR" "Volume-type backup without SQL dump"
+            rm -rf "$work_dir"
+            return 1
         fi
-        
-        if [ -n "$script_source" ]; then
-            # Обновляем APP_NAME в скрипте если нужно
-            if [ "$target_app_name" != "$original_app_name" ] && [ "$original_app_name" != "unknown" ]; then
-                echo -e "\033[38;5;244m   Adapting script for new app name...\033[0m"
-                sed "s/APP_NAME=\"$original_app_name\"/APP_NAME=\"$target_app_name\"/" "$script_source" > "/usr/local/bin/$target_app_name"
-            else
-                cp "$script_source" "/usr/local/bin/$target_app_name"
-            fi
-            
-            chmod +x "/usr/local/bin/$target_app_name"
-            echo -e "\033[1;32m✅ Management script installed: /usr/local/bin/$target_app_name\033[0m"
-            log_restore_operation "Script Installation" "SUCCESS" "Management script installed: /usr/local/bin/$target_app_name"
-        else
-            echo -e "\033[1;33m⚠️  No management script found in backup, skipping installation\033[0m"
-            log_restore_operation "Script Installation" "WARNING" "No management script found in backup"
-        fi
-        
-        # Очищаем временный файл
-        rm -f "/tmp/restore_script_$$"
     fi
-    
-    # Step 5.5: Проверка использования latest тега в docker-compose.yml
-    if [ -f "$target_dir/docker-compose.yml" ]; then
-        if grep -q "remnawave/backend:latest" "$target_dir/docker-compose.yml" 2>/dev/null; then
+
+    # Step 3: Валидация извлеченного бэкапа (ещё в staging)
+    echo -e "\033[38;5;250m📝 Step 3:\033[0m Validating extracted backup..."
+    if [ "${DEBUG_RESTORE:-false}" = "true" ] && [ -f "$stage_dir/docker-compose.yml" ]; then
+        echo -e "\033[38;5;244m   First 20 lines of docker-compose.yml:\033[0m"
+        head -20 "$stage_dir/docker-compose.yml" | sed 's/^/     /' 2>/dev/null || true
+    fi
+
+    if ! validate_extracted_backup "$stage_dir" "full" "$target_app_name"; then
+        echo -e "\033[1;31m❌ Backup validation failed! The current installation was not touched.\033[0m"
+        log_restore_operation "Backup Validation" "ERROR" "Validation failed, nothing changed"
+        rm -rf "$work_dir"
+        return 1
+    fi
+    log_restore_operation "Backup Validation" "SUCCESS" "Extracted backup validated"
+
+    # Step 4: Совместимость версий — пока панель работает и её версию можно прочитать
+    if [ -f "$stage_dir/backup-metadata.json" ]; then
+        echo -e "\033[38;5;250m📝 Step 4:\033[0m Checking version compatibility..."
+        local compat_rc=0
+        check_version_compatibility "$stage_dir/backup-metadata.json" || compat_rc=$?
+        if [ "$compat_rc" -ge 2 ]; then
+            echo -e "\033[38;5;244m   The current installation was not touched.\033[0m"
+            log_restore_operation "Version Check" "CANCELLED" "Aborted on version incompatibility"
+            rm -rf "$work_dir"
+            return 1
+        fi
+    fi
+
+    # Step 4b: Проверка использования latest тега в docker-compose.yml
+    if [ -f "$stage_dir/docker-compose.yml" ]; then
+        if grep -q "remnawave/backend:latest" "$stage_dir/docker-compose.yml" 2>/dev/null; then
             echo
             echo -e "\033[1;33m⚠️  IMPORTANT: Version Compatibility Warning!\033[0m"
             echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 60))\033[0m"
@@ -6966,30 +7009,91 @@ restore_full_from_archive() {
             echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 60))\033[0m"
             echo
             read -p "Continue with 'latest' tag? [y/N]: " -r latest_confirm
-            
+
             if [[ ! $latest_confirm =~ ^[Yy]$ ]]; then
                 echo -e "\033[1;33m⚠️  Restore cancelled by user due to version concerns\033[0m"
                 log_restore_operation "Version Check" "CANCELLED" "User cancelled due to latest tag usage"
+                rm -rf "$work_dir"
                 return 1
             fi
-            
+
             log_restore_operation "Version Check" "WARNING" "User accepted restore with latest tag"
             echo -e "\033[1;32m✅ Proceeding with latest tag (user accepted risk)...\033[0m"
             echo
         fi
     fi
-    
-    # Step 6: Запуск и восстановление БД (с расширенной обработкой ошибок)
-    echo -e "\033[38;5;250m📝 Step 6:\033[0m Starting database restore..."
+
+    # Step 5: Safety-дамп текущей БД (до любых изменений)
+    echo -e "\033[38;5;250m📝 Step 5:\033[0m Creating safety backup..."
+    local backup_parent_dir="$(dirname "$target_dir")/backups"
+    if ! create_safety_backup "$target_dir" "$target_app_name" "$backup_parent_dir"; then
+        log_restore_operation "Safety Backup" "ERROR" "Failed to create safety backup"
+        if ! restore_confirm_without_safety_dump; then
+            rm -rf "$work_dir"
+            return 1
+        fi
+        log_restore_operation "Safety Backup" "WARNING" "User continued without a database safety dump"
+    fi
+
+    # Step 6: Остановка существующих сервисов
+    local services_were_running=false
+    if [ -f "$target_dir/docker-compose.yml" ]; then
+        echo -e "\033[38;5;250m📝 Step 6:\033[0m Stopping existing services..."
+        if (cd "$target_dir" && docker compose ps -q 2>/dev/null | grep -q .); then
+            services_were_running=true
+            if (cd "$target_dir" && docker compose down) 2>/dev/null; then
+                echo -e "\033[1;32m✅ Services stopped\033[0m"
+                log_restore_operation "Service Shutdown" "SUCCESS" "All services stopped"
+            else
+                echo -e "\033[1;31m❌ Failed to stop services, aborting before any change\033[0m"
+                log_restore_operation "Service Shutdown" "ERROR" "Failed to stop services"
+                (cd "$target_dir" && docker compose up -d) >/dev/null 2>&1 || true
+                rm -rf "$work_dir"
+                return 1
+            fi
+        else
+            echo -e "\033[38;5;244m   No running services found\033[0m"
+            log_restore_operation "Service Shutdown" "INFO" "No running services found"
+        fi
+    fi
+
+    # Step 7: Подмена директорий: старая уходит в сторону, staging встаёт на место
+    echo -e "\033[38;5;250m📝 Step 7:\033[0m Switching installation directory..."
+    if [ -e "$target_dir" ]; then
+        if ! mv "$target_dir" "$old_dir"; then
+            echo -e "\033[1;31m❌ Cannot move the current installation aside\033[0m"
+            log_restore_operation "Directory Switch" "ERROR" "mv $target_dir $old_dir failed"
+            if [ "$services_were_running" = true ]; then
+                (cd "$target_dir" && docker compose up -d) >/dev/null 2>&1 || true
+            fi
+            rm -rf "$work_dir"
+            return 1
+        fi
+        echo -e "\033[38;5;244m   Previous installation moved to: $old_dir\033[0m"
+    else
+        old_dir=""
+    fi
+    if [ -e "$target_dir" ] || ! mv "$stage_dir" "$target_dir"; then
+        echo -e "\033[1;31m❌ Cannot move the restored files into $target_dir\033[0m"
+        log_restore_operation "Directory Switch" "ERROR" "mv $stage_dir $target_dir failed"
+        restore_full_rollback "$target_dir" "$old_dir" "$target_app_name" "$services_were_running"
+        rm -rf "$work_dir"
+        return 1
+    fi
+    echo -e "\033[1;32m✅ Restored files are in place: $target_dir\033[0m"
+    log_restore_operation "Directory Switch" "SUCCESS" "Restored tree moved into $target_dir"
+
+    # Step 8: Запуск и восстановление БД (с расширенной обработкой ошибок)
+    echo -e "\033[38;5;250m📝 Step 8:\033[0m Starting database restore..."
     if ! restore_database_in_existing_installation "$target_dir" "$target_app_name"; then
         echo -e "\033[1;31m❌ Database restore failed! Rolling back...\033[0m"
         log_restore_operation "Database Restore" "ERROR" "Database restore failed, initiating rollback"
-        rollback_from_safety_backup "$target_dir" "$target_app_name"
+        restore_full_rollback "$target_dir" "$old_dir" "$target_app_name" "$services_were_running"
+        rm -rf "$work_dir"
         return 1
     else
         log_restore_operation "Database Restore" "SUCCESS" "Database successfully restored"
     fi
-    
     # Step 6.5: Восстановление Telegram ботов (если есть)
     if [ -d "$target_dir/telegram-bots" ]; then
         echo -e "\033[38;5;250m📝 Step 6.5:\033[0m Restoring Telegram bots..."
@@ -7133,54 +7237,79 @@ restore_full_from_archive() {
         fi
     fi
     
-    # Step 7: Проверка целостности восстановления
-    echo -e "\033[38;5;250m📝 Step 7:\033[0m Performing final integrity check..."
+    # Step 9: Проверка целостности восстановления
+    echo -e "\033[38;5;250m📝 Step 9:\033[0m Performing final integrity check..."
     local integrity_result=0
-    verify_restore_integrity "$target_dir" "$target_app_name" "full"
-    integrity_result=$?
-    
+    verify_restore_integrity "$target_dir" "$target_app_name" "full" || integrity_result=$?
+
+    if [ $integrity_result -ge 2 ]; then
+        echo -e "\033[1;31m❌ Restore failed integrity check! Rolling back...\033[0m"
+        log_restore_operation "Full Restore" "ERROR" "Restore failed integrity check, rolling back"
+        restore_full_rollback "$target_dir" "$old_dir" "$target_app_name" "$services_were_running"
+        rm -rf "$work_dir"
+        return 1
+    fi
+
+    # Step 10: Установка управляющего скрипта (только после успешного restore)
+    if [ "$skip_install" = false ]; then
+        echo -e "\033[38;5;250m📝 Step 10:\033[0m Installing management script..."
+
+        local script_source=""
+
+        # Ищем скрипт в порядке приоритета
+        if [ -n "$install_script_from_backup" ] && [ -f "$install_script_from_backup" ]; then
+            script_source="$install_script_from_backup"
+            echo -e "\033[38;5;244m   Using script from backup\033[0m"
+        elif [ -f "$target_dir/install-script.sh" ]; then
+            script_source="$target_dir/install-script.sh"
+            echo -e "\033[38;5;244m   Using script from extracted files\033[0m"
+        elif [ -f "/usr/local/bin/$APP_NAME" ]; then
+            script_source="/usr/local/bin/$APP_NAME"
+            echo -e "\033[38;5;244m   Using current system script\033[0m"
+        fi
+
+        if [ -n "$script_source" ]; then
+            # Обновляем APP_NAME в скрипте если нужно
+            if [ "$target_app_name" != "$original_app_name" ] && [ "$original_app_name" != "unknown" ]; then
+                echo -e "\033[38;5;244m   Adapting script for new app name...\033[0m"
+                sed "s/APP_NAME=\"$original_app_name\"/APP_NAME=\"$target_app_name\"/" "$script_source" > "/usr/local/bin/$target_app_name"
+            elif [ "$script_source" != "/usr/local/bin/$target_app_name" ]; then
+                cp "$script_source" "/usr/local/bin/$target_app_name"
+            fi
+
+            chmod +x "/usr/local/bin/$target_app_name"
+            echo -e "\033[1;32m✅ Management script installed: /usr/local/bin/$target_app_name\033[0m"
+            log_restore_operation "Script Installation" "SUCCESS" "Management script installed: /usr/local/bin/$target_app_name"
+        else
+            echo -e "\033[1;33m⚠️  No management script found in backup, skipping installation\033[0m"
+            log_restore_operation "Script Installation" "WARNING" "No management script found in backup"
+        fi
+    fi
+
+    # Step 11: Финализация — переносим локальные бэкапы/логи старой установки
+    # (в архиве их нет) и убираем её копию: pre-restore архив остаётся
+    if [ -n "$old_dir" ] && [ -d "$old_dir" ]; then
+        local keep_dir keep_entry
+        for keep_dir in backups logs; do
+            [ -d "$old_dir/$keep_dir" ] || continue
+            mkdir -p "$target_dir/$keep_dir"
+            for keep_entry in "$old_dir/$keep_dir"/* "$old_dir/$keep_dir"/.[!.]*; do
+                [ -e "$keep_entry" ] || continue
+                mv -n "$keep_entry" "$target_dir/$keep_dir/" 2>/dev/null || true
+            done
+        done
+        rm -rf "$old_dir"
+    fi
+    rm -rf "$work_dir"
+
     if [ $integrity_result -eq 0 ]; then
         echo -e "\033[1;32m🎉 Full restore completed successfully!\033[0m"
         log_restore_operation "Full Restore" "SUCCESS" "Restore completed successfully with full integrity"
-        
-        # Очищаем временную копию бэкапа если создавалась
-        if [ -n "$temp_backup_copy" ] && [ -f "$temp_backup_copy" ]; then
-            echo -e "\033[38;5;244m   Cleaning up temporary backup copy...\033[0m"
-            rm -f "$temp_backup_copy"
-            log_restore_operation "Cleanup" "SUCCESS" "Temporary backup copy removed"
-        fi
-        
-        # Очищаем safety backup при успешном восстановлении
-        if [ -f "/tmp/safety_backup_location_$$" ]; then
-            local safety_backup_dir=$(cat "/tmp/safety_backup_location_$$")
-            echo -e "\033[38;5;244m   Cleaning up safety backup: $safety_backup_dir\033[0m"
-            rm -rf "$safety_backup_dir" 2>/dev/null
-            rm -f "/tmp/safety_backup_location_$$"
-            log_restore_operation "Cleanup" "SUCCESS" "Safety backup cleaned up"
-        fi
-        return 0
-    elif [ $integrity_result -eq 1 ]; then
+    else
         echo -e "\033[1;33m⚠️  Restore completed with warnings - please check the application\033[0m"
         log_restore_operation "Full Restore" "WARNING" "Restore completed with integrity warnings"
-        
-        # Очищаем временную копию бэкапа и при частичном успехе
-        if [ -n "$temp_backup_copy" ] && [ -f "$temp_backup_copy" ]; then
-            rm -f "$temp_backup_copy"
-        fi
-        
-        return 0
-    else
-        echo -e "\033[1;31m❌ Restore failed integrity check! Rolling back...\033[0m"
-        log_restore_operation "Full Restore" "ERROR" "Restore failed integrity check, rolling back"
-        
-        # Очищаем временную копию бэкапа и при ошибке
-        if [ -n "$temp_backup_copy" ] && [ -f "$temp_backup_copy" ]; then
-            rm -f "$temp_backup_copy"
-        fi
-        
-        rollback_from_safety_backup "$target_dir" "$target_app_name"
-        return 1
     fi
+    return 0
 }
 
 restore_database_only() {
@@ -7224,39 +7353,36 @@ restore_database_only() {
     
     echo -e "\033[1;32m✅ Proceeding with database-only restore...\033[0m"
     echo
-    
-    # Step 1: Создание safety backup базы данных
-    echo -e "\033[38;5;250m📝 Step 1:\033[0m Creating database safety backup..."
-    local backup_parent_dir="$(dirname "$target_dir")/backups"
-    mkdir -p "$backup_parent_dir"
-    
-    if ! create_safety_backup "$target_dir" "$target_app_name" "$backup_parent_dir"; then
-        echo -e "\033[1;33m⚠️  Failed to create safety backup, continuing with caution...\033[0m"
-        log_restore_operation "Safety Backup" "WARNING" "Failed to create safety backup"
-    else
-        log_restore_operation "Safety Backup" "SUCCESS" "Safety backup created"
+
+    if [ ! -f "$target_dir/docker-compose.yml" ]; then
+        echo -e "\033[1;31m❌ No installation found at $target_dir (docker-compose.yml missing)\033[0m"
+        echo -e "\033[38;5;244m   Database-only restore needs an existing installation; use a full backup instead\033[0m"
+        log_restore_operation "Database Only Restore" "ERROR" "No docker-compose.yml in $target_dir"
+        return 1
     fi
-    
-    echo -e "\033[38;5;250m📝 Step 2:\033[0m Preparing database file..."
-    
+
+    # Step 1-2: файл БД готовится и проверяется до каких-либо изменений
+    echo -e "\033[38;5;250m📝 Step 1:\033[0m Preparing database file..."
+
     local database_file=""
-    
+    local temp_db_dir
+    temp_db_dir=$(mktemp -d) || return 1
+
     # Получаем файл БД в зависимости от типа
     if [ "$backup_type" = "sql" ]; then
         database_file="$backup_file"
     elif [ "$backup_type" = "compressed_sql" ]; then
         # Распаковываем во временный файл
-        database_file="/tmp/restore_db_$$.sql"
+        database_file="$temp_db_dir/restore.sql"
         if gunzip -c "$backup_file" > "$database_file"; then
             echo -e "\033[1;32m✅ SQL file decompressed\033[0m"
         else
             echo -e "\033[1;31m❌ Failed to decompress SQL file!\033[0m"
+            rm -rf "$temp_db_dir"
             return 1
         fi
     elif [ "$backup_type" = "archive" ]; then
         # Извлекаем файл базы данных из архива (поддержка разных имен)
-        local temp_db_dir="/tmp/restore_db_$$"
-        mkdir -p "$temp_db_dir"
         
         # Сначала получаем список всех файлов в архиве
         local archive_contents
@@ -7264,6 +7390,10 @@ restore_database_only() {
         
         if [ ${#archive_contents[@]} -eq 0 ]; then
             echo -e "\033[1;31m❌ No database files found in archive!\033[0m"
+            if tar -tzf "$backup_file" 2>/dev/null | grep -q '/database-volume/'; then
+                echo -e "\033[38;5;244m   This is a volume-type backup (raw PostgreSQL data, no SQL dump).\033[0m"
+                echo -e "\033[38;5;244m   Extract it and run the bundled restore-volume.sh instead.\033[0m"
+            fi
             rm -rf "$temp_db_dir"
             return 1
         fi
@@ -7319,25 +7449,43 @@ restore_database_only() {
         
         # Используем улучшенную валидацию SQL
         if ! validate_sql_integrity "$database_file"; then
-            echo -e "\033[1;31m❌ Database file validation failed! Rolling back...\033[0m"
+            echo -e "\033[1;31m❌ Database file validation failed! Nothing has been changed.\033[0m"
             log_restore_operation "SQL Validation" "ERROR" "Database file failed validation"
-            rollback_from_safety_backup "$target_dir" "$target_app_name"
+            rm -rf "$temp_db_dir"
             return 1
         fi
-        
+
         log_restore_operation "SQL Validation" "SUCCESS" "Database file validation passed"
         echo -e "\033[1;32m✅ Database file validation passed\033[0m"
     else
         echo -e "\033[1;31m❌ Database file not found or inaccessible!\033[0m"
         log_restore_operation "File Check" "ERROR" "Database file not found or inaccessible"
+        rm -rf "$temp_db_dir"
         return 1
     fi
-    
+
+    # Step 3b: Safety-дамп текущей БД — обязателен перед DROP SCHEMA
+    echo -e "\033[38;5;250m📝 Step 3b:\033[0m Creating database safety backup..."
+    local backup_parent_dir="$(dirname "$target_dir")/backups"
+    local services_were_running=false
+    if (cd "$target_dir" && docker compose ps -q 2>/dev/null | grep -q .); then
+        services_were_running=true
+    fi
+    if ! create_safety_backup "$target_dir" "$target_app_name" "$backup_parent_dir"; then
+        log_restore_operation "Safety Backup" "ERROR" "Failed to create safety backup"
+        if ! restore_confirm_without_safety_dump; then
+            rm -rf "$temp_db_dir"
+            return 1
+        fi
+        log_restore_operation "Safety Backup" "WARNING" "User continued without a database safety dump"
+    fi
+
     # Step 4: Восстанавливаем БД в существующей установке (с обработкой ошибок)
     if ! restore_database_in_existing_installation "$target_dir" "$target_app_name" "$database_file"; then
         echo -e "\033[1;31m❌ Database restore failed! Rolling back...\033[0m"
         log_restore_operation "Database Restore" "ERROR" "Database restore failed, initiating rollback"
-        rollback_from_safety_backup "$target_dir" "$target_app_name"
+        rollback_from_safety_backup "$target_dir" "$target_app_name" "$services_were_running"
+        rm -rf "$temp_db_dir"
         return 1
     fi
     
@@ -7350,23 +7498,18 @@ restore_database_only() {
     if [ $integrity_result -le 1 ]; then
         echo -e "\033[1;32m🎉 Database restore completed successfully!\033[0m"
         log_restore_operation "Database Only Restore" "SUCCESS" "Database restore completed with integrity check"
-        # Очищаем safety backup при успешном восстановлении
-        if [ -f "/tmp/safety_backup_location_$$" ]; then
-            local safety_backup_dir=$(cat "/tmp/safety_backup_location_$$")
-            echo -e "\033[38;5;244m   Cleaning up safety backup: $safety_backup_dir\033[0m"
-            rm -rf "$safety_backup_dir" 2>/dev/null
-            rm -f "/tmp/safety_backup_location_$$"
-        fi
     else
         echo -e "\033[1;33m⚠️  Database restore completed but integrity check has warnings\033[0m"
+        log_restore_operation "Database Only Restore" "WARNING" "Integrity check reported problems"
     fi
-    
+    # The safety dump is kept on purpose: it is the only copy of the previous data
+    if [ -n "$RESTORE_SAFETY_BACKUP_DIR" ] && [ -s "$RESTORE_SAFETY_BACKUP_DIR/database_safety.sql" ]; then
+        echo -e "\033[38;5;244m   Previous database kept at: $RESTORE_SAFETY_BACKUP_DIR/database_safety.sql\033[0m"
+    fi
+
     # Очищаем временные файлы
-    if [ "$backup_type" = "compressed_sql" ]; then
-        rm -f "/tmp/restore_db_$$.sql"
-    elif [ "$backup_type" = "archive" ]; then
-        rm -rf "/tmp/restore_db_$$"
-    fi
+    rm -rf "$temp_db_dir"
+    return 0
 }
 
 restore_database_in_existing_installation() {
@@ -7496,8 +7639,10 @@ restore_database_in_existing_installation() {
 
     # Запускаем ТОЛЬКО базу данных для восстановления
     # (сервис в compose называется remnawave-db независимо от имени установки)
-    local db_service
+    local db_service db_container
     db_service=$(get_db_service_name)
+    # container_name comes from the compose file (may differ from ${target_app_name}-db)
+    db_container=$(resolve_db_container "$target_app_name")
     local db_startup_log="/tmp/db_startup_$$.log"
     if docker compose up -d "$db_service" 2>"$db_startup_log"; then
         echo -e "\033[1;32m✅ Database service started\033[0m"
@@ -7508,7 +7653,7 @@ restore_database_in_existing_installation() {
         local max_attempts=60
         
         while [ $attempts -lt $max_attempts ]; do
-            local health_status=$(docker inspect --format='{{.State.Health.Status}}' "${target_app_name}-db" 2>/dev/null)
+            local health_status=$(docker inspect --format='{{.State.Health.Status}}' "$db_container" 2>/dev/null)
             
             if [ "$health_status" == "healthy" ]; then
                 echo -e "\033[1;32m✅ Database is healthy (attempt $((attempts + 1)), ${attempts}s)\033[0m"
@@ -7526,7 +7671,7 @@ restore_database_in_existing_installation() {
             if [ $attempts -eq $max_attempts ]; then
                 echo -e "\033[1;31m❌ Database healthcheck timeout after $max_attempts seconds!\033[0m"
                 echo -e "\033[38;5;244m   Final status: ${health_status:-unknown}\033[0m"
-                echo -e "\033[38;5;244m   Check logs: docker compose logs ${target_app_name}-db\033[0m"
+                echo -e "\033[38;5;244m   Check logs: docker compose logs $db_service\033[0m"
                 if [ -f "$db_startup_log" ]; then
                     echo -e "\033[38;5;244m   Startup errors:\033[0m"
                     head -10 "$db_startup_log" | sed 's/^/     /'
@@ -7549,7 +7694,6 @@ restore_database_in_existing_installation() {
     
     echo -e "\033[38;5;250m📝 Restoring database...\033[0m"
     
-    local db_container="${target_app_name}-db"
     local postgres_user="postgres"
     local postgres_password="postgres"
     local postgres_db="postgres"
@@ -7648,7 +7792,7 @@ restore_database_in_existing_installation() {
             echo -e "\033[38;5;244m   Last operations:\033[0m"
             tail -5 "$restore_log" | sed 's/^/     /'
         fi
-        echo -e "\033[38;5;244m   Check database logs: docker compose logs ${target_app_name}-db\033[0m"
+        echo -e "\033[38;5;244m   Check database logs: docker compose logs $db_service\033[0m"
         
         # Пытаемся восстановить старую схему при неудаче
         if [ -f "$current_schema_backup" ] && [ -s "$current_schema_backup" ]; then
@@ -7792,11 +7936,10 @@ schedule_test_telegram() {
     
     # Читаем прокси из .env панели (если задан и раскомментирован)
     local tg_proxy=""
-    local curl_proxy_args=""
     if [ -f "$ENV_FILE" ]; then
         tg_proxy=$(grep "^TELEGRAM_BOT_PROXY=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2- | sed 's/^"//;s/"$//' || true)
-        if [ -n "$tg_proxy" ] && [ "$tg_proxy" != "change_me" ]; then
-            curl_proxy_args="--proxy $tg_proxy"
+        [ "$tg_proxy" = "change_me" ] && tg_proxy=""
+        if [ -n "$tg_proxy" ]; then
             echo -e "\033[38;5;244mUsing proxy: $(printf '%s' "$tg_proxy" | sed -E 's#^([a-zA-Z0-9+.-]+://)?[^/]*@#\1***@#')\033[0m"
         fi
     fi
@@ -7817,7 +7960,8 @@ schedule_test_telegram() {
         params="$params&message_thread_id=$thread_id"
     fi
     
-    local response=$(curl -s --connect-timeout 20 --max-time 30 -X POST $curl_proxy_args "$api_url/sendMessage" -d "$params")
+    local response
+    response=$(schedule_tg_curl_config "$api_url/sendMessage" "$tg_proxy" | curl -s --connect-timeout 20 --max-time 30 -X POST -K - -d "$params")
     
     if echo "$response" | jq -e '.ok' >/dev/null 2>&1; then
         echo -e "\033[1;32m✅ Test message sent successfully!\033[0m"
@@ -8323,8 +8467,9 @@ schedule_reset_config() {
     read -p "Reset all backup configuration to defaults? [y/N]: " confirm
     
     if [[ $confirm =~ ^[Yy]$ ]]; then
-        cat > "$BACKUP_CONFIG_FILE" << 'EOF'
+        ( umask 077; cat > "$BACKUP_CONFIG_FILE" ) << EOF
 {
+  "app_name": "$APP_NAME",
   "schedule": "0 2 * * *",
   "compression": {
     "enabled": true,
@@ -8346,6 +8491,7 @@ schedule_reset_config() {
   }
 }
 EOF
+        chmod 600 "$BACKUP_CONFIG_FILE" 2>/dev/null || true
         echo -e "\033[1;32m✅ Configuration reset to defaults\033[0m"
     else
         echo -e "\033[38;5;250mReset cancelled\033[0m"
