@@ -29,6 +29,7 @@ setup_sandbox
 for args in "down --help" "down -h" "install --help" "install --name mypanel --help" \
             "uninstall --help" "update --help" "restart --help" "up --help" \
             "upgrade-postgres --help" "caddy install --help" "caddy reset-user -h" \
+            "caddy edit --help" "caddy logs --help" "caddy --help" \
             "status --help" "edit-env --help" "logs --help"; do
     # shellcheck disable=SC2086
     out=$(run_cli $args); rc=$?
@@ -47,6 +48,23 @@ it "'down --help' names the down command"
 assert_contains "$(run_cli down --help)" "down"
 it "'up --help' documents --no-logs"
 assert_contains "$(run_cli up --help)" "--no-logs"
+it "'caddy edit --help' shows the caddy help, not 'Unknown command'"
+out=$(run_cli caddy edit --help)
+if [[ "$out" == *"Caddy Management Commands"* ]] && [[ "$out" != *"Unknown command"* ]]; then pass; else fail "wrong help" "$(printf '%s' "$out" | head -c 400)"; fi
+it "'help caddy' documents the caddy actions"
+out=$(run_cli help caddy)
+if [[ "$out" == *"caddy [action]"* ]] && [[ "$out" != *"Unknown command"* ]]; then pass; else fail "wrong help" "$(printf '%s' "$out" | head -c 400)"; fi
+
+# --- --name validation ---------------------------------------------------------
+for bad in 1234 007 Panel "a.b"; do
+    it "'install --name $bad' is refused before anything runs"
+    out=$(run_cli install --name "$bad"); rc=$?
+    if [ "$rc" -eq 1 ] && [[ "$out" == *"--name must"* ]] && [ -z "$(cat "$DOCKER_LOG")" ]; then pass; else fail "rc=$rc" "$(printf '%s' "$out" | head -c 300)"; fi
+done
+it "a name with digits and a letter is accepted ('install --name panel2 --help')"
+assert_rc "$(run_cli install --name panel2 --help >/dev/null; echo $?)" 0
+it "an all-digit name is also refused by install-script"
+run_cli install-script --name 1234 >/dev/null; assert_rc "$?" 1
 teardown_sandbox
 
 # --- routing rules -----------------------------------------------------------
@@ -62,6 +80,8 @@ it "--help anywhere after the command is honoured"
 assert_eq "$(cli_route_help install --dev --help)" "HELP:install"
 it "caddy subcommands route to the caddy help screen"
 assert_eq "$(cli_route_help caddy install --help)" "CADDY:help"
+it "'caddy edit --help' routes to the caddy help screen"
+assert_eq "$(cli_route_help caddy edit --help)" "CADDY:help"
 for own in backup restore schedule install-subpage install-subpage-standalone; do
     it "'$own --help' is left to the command's own help"
     cli_route_help "$own" --help >/dev/null; assert_rc "$?" 1

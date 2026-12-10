@@ -189,10 +189,14 @@ fi
 unset PGPASSWORD
 
 if [ "$BACKUP_ENTIRE_FOLDER" = "true" ]; then
-    # Whole folder except backups/ (local archives would be packed into every new one)
+    # Whole folder except backups/ (local archives would be packed into every new
+    # one) and any db_backup.sql* left there (e.g. by restore.sh): it would
+    # overwrite the fresh dump written above
     for entry in "$COMPOSE_PATH"/* "$COMPOSE_PATH"/.[!.]*; do
         [ -e "$entry" ] || continue
-        [ "$(basename "$entry")" = "backups" ] && continue
+        case "$(basename "$entry")" in
+            backups|db_backup.sql*) continue ;;
+        esac
         cp -a "$entry" "$BACKUP_DIR/" || { echo "Error: Failed to copy $entry"; exit 1; }
     done
     CONTENTS="📁 Entire folder ($COMPOSE_PATH, without backups/)

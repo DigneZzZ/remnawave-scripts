@@ -6,7 +6,7 @@
 . "$(cd "$(dirname "$0")" && pwd)/lib/harness.sh"
 SUITE_NAME="restore"
 
-RESTORE_FUNCS='restore_abs_path|restore_path_is_inside|restore_resolve_target_dir|resolve_db_container|resolve_db_volume|restore_read_pg_creds|restore_wait_pg_ready|restore_confirm_without_safety_dump|get_db_service_name|ensure_db_volume_pg_compatibility|log_restore_operation|check_system_resources|validate_sql_integrity|validate_extracted_backup|create_safety_backup|rollback_from_safety_backup|restore_full_rollback|restore_telegram_bots|restore_from_backup|restore_full_from_archive|restore_database_only|restore_database_in_existing_installation'
+RESTORE_FUNCS='restore_stop_app_services|restore_abs_path|restore_path_is_inside|restore_resolve_target_dir|resolve_db_container|resolve_db_volume|restore_read_pg_creds|restore_wait_pg_ready|restore_confirm_without_safety_dump|get_db_service_name|ensure_db_volume_pg_compatibility|log_restore_operation|check_system_resources|validate_sql_integrity|validate_extracted_backup|create_safety_backup|rollback_from_safety_backup|restore_full_rollback|restore_telegram_bots|restore_from_backup|restore_full_from_archive|restore_database_only|restore_database_in_existing_installation'
 
 eval "$(awk -v names="^(${RESTORE_FUNCS})\\\\(\\\\) \\\\{$" '
     $0 ~ names { inside = 1 }
@@ -307,6 +307,25 @@ it "database-only: failed import returns non-zero"
 if [ "$RC" -ne 0 ]; then pass; else fail "rc=$RC"; fi
 it "database-only: the full safety dump (not a schema-only copy) is re-imported"
 assert_contains "$(cat "$SANDBOX"/stdin-import-*.sql 2>/dev/null)" "SAFETY DUMP"
+it "database-only: panel services are stopped before the schema is dropped"
+stop_line=$(grep -n -F "compose stop" "$DOCKER_LOG" | head -1 | cut -d: -f1)
+drop_line=$(grep -n -F "DROP SCHEMA" "$DOCKER_LOG" | head -1 | cut -d: -f1)
+if [ -n "$stop_line" ] && [ -n "$drop_line" ] && [ "$stop_line" -lt "$drop_line" ]; then pass; else fail "stop=$stop_line drop=$drop_line" "$(cat "$DOCKER_LOG")"; fi
+it "database-only: services are started again after the rollback"
+assert_contains "$(tail -1 "$DOCKER_LOG")" "compose up -d"
+teardown_sandbox
+
+setup_restore_case
+printf -- '-- PostgreSQL database dump\nCREATE TABLE users (id int);\nINSERT INTO users VALUES (42);\n-- padding padding padding padding padding\n' > "$SANDBOX/incoming/db.sql"
+OUT=$(cd "$SANDBOX/incoming" && printf 'y\n' | restore_from_backup "db.sql" remnawave true true true "$OPT" 2>&1)
+RC=$?
+it "database-only: a successful import returns 0"
+assert_rc "$RC" 0
+it "database-only: no panel service runs while the schema is dropped"
+stop_line=$(grep -n -F "compose stop" "$DOCKER_LOG" | head -1 | cut -d: -f1)
+drop_line=$(grep -n -F "DROP SCHEMA" "$DOCKER_LOG" | head -1 | cut -d: -f1)
+up_after=$(awk -v d="${drop_line:-0}" 'NR > d && /compose up -d$/ { print NR; exit }' "$DOCKER_LOG")
+if [ -n "$stop_line" ] && [ -n "$drop_line" ] && [ "$stop_line" -lt "$drop_line" ] && [ -n "$up_after" ]; then pass; else fail "stop=$stop_line drop=$drop_line up=$up_after" "$(cat "$DOCKER_LOG")"; fi
 teardown_sandbox
 
 # --- A7: restore under another name ------------------------------------------------
@@ -367,5 +386,118 @@ if [[ "$rv" == *"find /target -mindepth 1 -delete"* ]] && [[ "$rv" != *"volume r
 it "generated backup script dumps the bot DB without a TTY and checks the pipe"
 bk="$(awk '/<<.BACKUP_SCRIPT_EOF.$/{f=1;next} /^BACKUP_SCRIPT_EOF$/{f=0} f' "$SCRIPT_UNDER_TEST")"
 if [[ "$bk" == *"set -o pipefail; docker exec \"\$bot_db_container\" pg_dumpall"* ]] && [[ "$bk" != *"docker exec -t"* ]]; then pass; else fail "pg_dumpall still via -t / unchecked pipe"; fi
+
+# --- restore.sh (standalone, for remnawave-backup.sh archives) -----------------
+
+# run_restore_sh <mode> : drives the interactive prompts (path, archive, mode, y)
+run_restore_sh() {
+    OUT=$(cd "$SANDBOX" && printf '3\n%s\n%s\n%s\ny\n' "$TARGET" "$SANDBOX/incoming/rb.tar.gz" "$1" \
+        | bash "$REPO_ROOT/restore.sh" 2>&1)
+    RC=$?
+}
+
+setup_restore_sh_case() {
+    setup_restore_case
+    mkdir -p "$SANDBOX/rb"
+    printf '%s\n' "$COMPOSE_YML" > "$SANDBOX/rb/docker-compose.yml"
+    printf '%s\n' "$ENV_FILE_CONTENT" > "$SANDBOX/rb/.env"
+    printf -- '-- PostgreSQL database dump\nCREATE TABLE users (id int);\nINSERT INTO users VALUES (7);\n' > "$SANDBOX/rb/db_backup.sql"
+    "$REAL_TAR" -czf "$SANDBOX/incoming/rb.tar.gz" -C "$SANDBOX/rb" .
+}
+
+setup_restore_sh_case
+run_restore_sh 2
+it "restore.sh (database only) succeeds"
+assert_rc "$RC" 0
+it "restore.sh imports the archive's dump"
+assert_contains "$(cat "$SANDBOX/imported.sql" 2>/dev/null)" "VALUES (7)"
+it "restore.sh removes the extracted db_backup.sql from the compose dir"
+assert_file_missing "$TARGET/db_backup.sql"
+it "restore.sh stops the panel services before dropping the schema"
+stop_line=$(grep -n -F "compose stop" "$DOCKER_LOG" | head -1 | cut -d: -f1)
+drop_line=$(grep -n -F "DROP SCHEMA" "$DOCKER_LOG" | head -1 | cut -d: -f1)
+if [ -n "$stop_line" ] && [ -n "$drop_line" ] && [ "$stop_line" -lt "$drop_line" ]; then pass; else fail "stop=$stop_line drop=$drop_line" "$(cat "$DOCKER_LOG")"; fi
+it "restore.sh starts everything again at the end"
+assert_contains "$(tail -1 "$DOCKER_LOG")" "compose up -d"
+teardown_sandbox
+
+setup_restore_sh_case
+export STUB_IMPORT_FAIL=1
+run_restore_sh 2
+it "restore.sh: a failed import exits non-zero"
+if [ "$RC" -ne 0 ]; then pass; else fail "rc=$RC"; fi
+it "restore.sh: the previous database is put back"
+assert_contains "$OUT" "Previous database restored"
+it "restore.sh: the stopped services are started again after the rollback"
+assert_contains "$(tail -1 "$DOCKER_LOG")" "compose up -d"
+it "restore.sh: the extracted dump is removed on failure too"
+assert_file_missing "$TARGET/db_backup.sql"
+teardown_sandbox
+
+setup_restore_sh_case
+run_restore_sh 1
+it "restore.sh (full) succeeds and leaves no db_backup.sql in the compose dir"
+if [ "$RC" -eq 0 ] && [ ! -e "$TARGET/db_backup.sql" ]; then pass; else fail "rc=$RC" "$(ls -A "$TARGET")"; fi
+teardown_sandbox
+
+# --- remnawave-backup.sh "entire folder": a stale dump never replaces the fresh one
+
+it "remnawave-backup.sh entire-folder copy skips db_backup.sql* and backups/"
+setup_sandbox
+loop="$(awk '/^if \[ "\$BACKUP_ENTIRE_FOLDER" = "true" \]; then$/{f=1;next} f && /^    done$/{print; exit} f' "$REPO_ROOT/remnawave-backup.sh")"
+COMPOSE_PATH="$SANDBOX/panel"; BACKUP_DIR="$SANDBOX/out"
+mkdir -p "$COMPOSE_PATH/backups" "$BACKUP_DIR"
+echo stale > "$COMPOSE_PATH/db_backup.sql"; echo stale > "$COMPOSE_PATH/db_backup.sql.gz"
+echo compose > "$COMPOSE_PATH/docker-compose.yml"; echo old > "$COMPOSE_PATH/backups/a.tar.gz"
+echo fresh > "$BACKUP_DIR/db_backup.sql"
+eval "$loop"
+if [ "$(cat "$BACKUP_DIR/db_backup.sql")" = fresh ] && [ ! -e "$BACKUP_DIR/db_backup.sql.gz" ] \
+    && [ ! -e "$BACKUP_DIR/backups" ] && [ -f "$BACKUP_DIR/docker-compose.yml" ]; then pass
+else fail "copy loop result wrong" "$(ls -A "$BACKUP_DIR"; cat "$BACKUP_DIR/db_backup.sql")"; fi
+teardown_sandbox
+
+it "generated backup script never lets a stale database.sql in \$APP_DIR replace the fresh dump"
+if [[ "$bk" == *"--exclude='/database.sql'"* ]] && [[ "$bk" == *"--exclude='/database-volume/'"* ]]; then pass; else fail "rsync copies database.sql over the fresh dump"; fi
+
+# --- generated backup script / restore-volume.sh: names from the compose file ----
+
+it "generated backup script resolves the DB container and volume from docker-compose.yml"
+if [[ "$bk" == *'db_container=$(compose_db_container)'* ]] && [[ "$bk" != *'db_container="${APP_NAME}-db"'* ]] \
+    && [[ "$bk" == *'db_volume=$(compose_db_volume)'* ]] && [[ "$bk" != *'db_volume="${APP_NAME}-db-data"'* ]]; then pass; else fail "hardcoded \${APP_NAME}-db names left"; fi
+it "generated restore-volume.sh resolves them the same way"
+if [[ "$rv" == *'DB_CONTAINER=$(compose_db_container)'* ]] && [[ "$rv" == *'DB_VOLUME=$(compose_db_volume)'* ]]; then pass; else fail "restore-volume.sh still hardcodes names"; fi
+
+setup_sandbox
+eval "$(printf '%s\n' "$rv" | awk '/^compose_db_container\(\) \{$/,/^}$/' )"
+eval "$(printf '%s\n' "$rv" | awk '/^compose_db_volume\(\) \{$/,/^}$/' )"
+APP_NAME=newpanel; APP_DIR="$SANDBOX/newpanel"; mkdir -p "$APP_DIR"
+it "runtime resolver: falls back to \${APP_NAME}-db without a compose file"
+assert_eq "$(compose_db_container) $(compose_db_volume)" "newpanel-db newpanel-db-data"
+printf '%s\n' "$COMPOSE_YML" > "$APP_DIR/docker-compose.yml"
+it "runtime resolver: a panel restored as 'newpanel' keeps remnawave-db / remnawave-db-data"
+assert_eq "$(compose_db_container) $(compose_db_volume)" "remnawave-db remnawave-db-data"
+teardown_sandbox
+
+it "generated backup script version is bumped so existing installs regenerate it"
+assert_contains "$bk" 'BACKUP_SCRIPT_VERSION="1.7.1"'
+
+# --- install: secrets reused from an existing .env --------------------------------
+
+eval "$(awk '/^env_file_value\(\) \{$/{f=1} f{print} f && $0=="}"{exit}' "$SCRIPT_UNDER_TEST")"
+setup_sandbox
+printf 'APP_SECRET="abc\x27def"\r\nJWT_AUTH_SECRET=\x27q"x\x27\r\nWEBHOOK_SECRET_HEADER=plain\r\nODD="half\n' > "$SANDBOX/.env"
+it "env value: CR removed and matching double quotes stripped, inner quote kept"
+assert_eq "$(env_file_value "$SANDBOX/.env" APP_SECRET)" "abc'def"
+it "env value: matching single quotes stripped, inner double quote kept"
+assert_eq "$(env_file_value "$SANDBOX/.env" JWT_AUTH_SECRET)" 'q"x'
+it "env value: unquoted CRLF value loses only the CR"
+assert_eq "$(env_file_value "$SANDBOX/.env" WEBHOOK_SECRET_HEADER)" "plain"
+it "env value: an unmatched quote is left alone"
+assert_eq "$(env_file_value "$SANDBOX/.env" ODD)" '"half'
+it "env value: a missing key is empty"
+assert_eq "$(env_file_value "$SANDBOX/.env" NOPE)" ""
+teardown_sandbox
+it "install reuses secrets through env_file_value (no blanket quote stripping)"
+if [ "$(grep -c 'env_file_value "$ENV_FILE" \(APP_SECRET\|JWT_AUTH_SECRET\|WEBHOOK_SECRET_HEADER\)' "$SCRIPT_UNDER_TEST")" = 3 ]; then pass; else fail "secret reuse not via env_file_value"; fi
 
 finish_suite

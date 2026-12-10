@@ -93,8 +93,34 @@ if ! docker compose version >/dev/null 2>&1; then
     exit 1
 fi
 
+# On any exit: drop the extracted dump from the compose dir (remnawave-backup.sh
+# would otherwise pack this stale copy into later "entire folder" backups) and
+# start the services that were stopped for the import again, unless the database
+# was left half-restored.
+DUMP_EXTRACTED=false
+SERVICES_STOPPED=false
+DB_CONSISTENT=true
+restore_cleanup() {
+    local rc=$?
+    if [ "$DUMP_EXTRACTED" = true ]; then
+        rm -f "$RESTORE_PATH/db_backup.sql" "$RESTORE_PATH/db_backup.sql.gz"
+    fi
+    if [ "$rc" -ne 0 ] && [ "$SERVICES_STOPPED" = true ]; then
+        if [ "$DB_CONSISTENT" = true ]; then
+            echo -e "${BLUE}Starting the services that were stopped for the restore...${NC}"
+            (cd "$RESTORE_PATH" && docker compose up -d) || \
+                echo -e "${YELLOW}⚠ Could not start them: cd $RESTORE_PATH && docker compose up -d${NC}"
+        else
+            echo -e "${YELLOW}⚠ Panel services left stopped: the database is not in a usable state${NC}"
+        fi
+    fi
+    return "$rc"
+}
+trap restore_cleanup EXIT
+
 if [ "$mode" = "1" ]; then
     echo -e "${BLUE}Extracting backup archive to $RESTORE_PATH...${NC}"
+    DUMP_EXTRACTED=true
     tar -xzvf "$BACKUP_ARCHIVE" -C "$RESTORE_PATH"
     if [ $? -ne 0 ]; then
         echo -e "${RED}✖ Error: Failed to extract archive${NC}"
@@ -111,6 +137,7 @@ if [ -f "$RESTORE_PATH/docker-compose.yml" ]; then
             echo -e "${RED}✖ Error: Failed to extract db_backup.sql from archive${NC}"
             exit 1
         fi
+        DUMP_EXTRACTED=true
         mv -f "$DB_TMP/$DB_MEMBER" "$RESTORE_PATH/$(basename "$DB_MEMBER")"
         rm -rf "$DB_TMP"
     fi
@@ -139,6 +166,27 @@ if [ -f "$RESTORE_PATH/docker-compose.yml" ]; then
         prompt_input "${BLUE}Enter PostgreSQL password${NC}" POSTGRES_PASSWORD ""
     fi
     export PGPASSWORD="$POSTGRES_PASSWORD"
+
+    # Nothing but the database may run while the schema is dropped and
+    # re-imported: the panel would write into (or migrate) a half-empty DB
+    if docker compose ps -q 2>/dev/null | grep -q .; then
+        echo -e "${BLUE}Stopping panel services (the database stays up)...${NC}"
+        SERVICES_STOPPED=true
+        STOP_RC=0
+        if APP_SERVICES=$(docker compose config --services 2>/dev/null); then
+            APP_SERVICES=$(printf '%s\n' "$APP_SERVICES" | grep -vx 'remnawave-db')
+            if [ -n "$APP_SERVICES" ]; then
+                # shellcheck disable=SC2086
+                docker compose stop $APP_SERVICES || STOP_RC=$?
+            fi
+        else
+            docker compose stop || STOP_RC=$?
+        fi
+        if [ "$STOP_RC" -ne 0 ]; then
+            echo -e "${RED}✖ Error: Failed to stop the panel services${NC}"
+            exit 1
+        fi
+    fi
 
     echo -e "${BLUE}Starting database container...${NC}"
     docker compose up -d remnawave-db
@@ -173,9 +221,11 @@ if [ -f "$RESTORE_PATH/docker-compose.yml" ]; then
         echo -e "${GREEN}✔ Current database saved: $SAFETY_DUMP${NC}"
 
         echo -e "${BLUE}Dropping existing schema in database '$POSTGRES_DB'...${NC}"
+        DB_CONSISTENT=false
         docker exec remnawave-db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
         if [ $? -ne 0 ]; then
             echo -e "${RED}✖ Error: Failed to drop schema${NC}"
+            DB_CONSISTENT=true  # a single -c is one transaction: nothing was dropped
             docker compose logs remnawave-db
             exit 1
         fi
@@ -189,12 +239,14 @@ if [ -f "$RESTORE_PATH/docker-compose.yml" ]; then
             if docker exec remnawave-db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >/dev/null \
                 && docker exec -i remnawave-db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < "$SAFETY_DUMP" >/dev/null; then
                 echo -e "${YELLOW}⚠ Previous database restored${NC}"
+                DB_CONSISTENT=true
             else
                 echo -e "${RED}✖ Could not put the previous database back; import $SAFETY_DUMP manually${NC}"
             fi
             exit 1
         fi
         echo -e "${GREEN}✔ Database restored successfully${NC}"
+        DB_CONSISTENT=true
 
         echo -e "${BLUE}Stopping database container...${NC}"
         docker compose down

@@ -4,7 +4,7 @@
 # VERSION=6.8.1
 
 SCRIPT_VERSION="6.8.1"
-BACKUP_SCRIPT_VERSION="1.7.0"  # Версия backup скрипта создаваемого Schedule функцией
+BACKUP_SCRIPT_VERSION="1.7.1"  # Версия backup скрипта создаваемого Schedule функцией
 
 # Original invocation, captured before any shifting, so a self-update can
 # re-exec the new script with exactly the command the user typed.
@@ -53,8 +53,10 @@ while [[ $# -gt 0 ]]; do
             if [[ "$COMMAND" == "install" || "$COMMAND" == "install-script" ]]; then
                 # Checked before anything is written: docker compose -p rejects
                 # uppercase letters and dots, which used to fail half-way through.
-                if [[ ! "$2" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-                    echo "Error: --name must start with a lowercase letter or digit and contain only a-z, 0-9, '-' and '_' (got: '$2')."
+                # At least one letter: an all-digit name (e.g. 1234) is mapped back
+                # to "remnawave" when the installed CLI derives APP_NAME from $0.
+                if [[ ! "$2" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || [[ ! "$2" =~ [a-z] ]]; then
+                    echo "Error: --name must start with a lowercase letter or digit, contain at least one letter and only a-z, 0-9, '-' and '_' (got: '$2')."
                     exit 1
                 fi
                 APP_NAME="$2"
@@ -4564,7 +4566,7 @@ schedule_create_backup_script() {
 #!/bin/bash
 
 # Backup Script Version - used for compatibility checking
-BACKUP_SCRIPT_VERSION="1.7.0"
+BACKUP_SCRIPT_VERSION="1.7.1"
 BACKUP_SCRIPT_DATE="$(date '+%Y-%m-%d')"
 
 # Archives, dumps and temp copies contain the DB and .env secrets: root-only
@@ -4768,7 +4770,35 @@ if [ -f "$APP_DIR/.env" ]; then
     postgres_db=$(grep "^POSTGRES_DB=" "$APP_DIR/.env" | head -1 | cut -d'=' -f2- 2>/dev/null | sed 's/^"//;s/"$//' || echo "postgres")
 fi
 
-db_container="${APP_NAME}-db"
+# DB container / volume names come from docker-compose.yml: a panel restored
+# under another name keeps the original container_name and volume name.
+# "${APP_NAME}-db" / "${APP_NAME}-db-data" are only the fallback.
+compose_db_container() {
+    local compose="$APP_DIR/docker-compose.yml" name=""
+    if [ -f "$compose" ]; then
+        name=$(awk '
+            match($0, /^[[:space:]]+/) && substr($0, RLENGTH + 1) ~ /^[A-Za-z0-9_.-]+-db:[[:space:]]*$/ { ind = RLENGTH; inside = 1; next }
+            inside && /^[[:space:]]*[^[:space:]#]/ { match($0, /^[[:space:]]*/); if (RLENGTH <= ind) inside = 0 }
+            inside && /^[[:space:]]+container_name:/ {
+                sub(/^[[:space:]]+container_name:[[:space:]]*/, ""); gsub(/["\047]/, ""); sub(/[[:space:]]+$/, "")
+                print; exit
+            }
+        ' "$compose" 2>/dev/null)
+    fi
+    case "$name" in *'$'*) name="" ;; esac  # unresolved ${VAR}
+    echo "${name:-${APP_NAME}-db}"
+}
+
+compose_db_volume() {
+    local compose="$APP_DIR/docker-compose.yml" vol=""
+    if [ -f "$compose" ]; then
+        vol=$(grep -E "^[[:space:]]+name:[[:space:]]*['\"]?[A-Za-z0-9_.-]+-db-data['\"]?[[:space:]]*$" "$compose" 2>/dev/null \
+            | head -1 | sed -E "s/^[[:space:]]+name:[[:space:]]*//; s/['\"]//g; s/[[:space:]]+$//")
+    fi
+    echo "${vol:-${APP_NAME}-db-data}"
+}
+
+db_container=$(compose_db_container)
 
 # Проверяем что контейнер существует и запущен
 if ! check_container_running "$db_container"; then
@@ -4812,7 +4842,7 @@ case "$BACKUP_TYPE" in
         docker stop "$db_container" >/dev/null 2>&1
         
         # Находим volume базы данных
-        db_volume="${APP_NAME}-db-data"
+        db_volume=$(compose_db_volume)
         
         # Создаем директорию для volume
         volume_backup_dir="$temp_backup_dir/database-volume"
@@ -4864,7 +4894,7 @@ case "$BACKUP_TYPE" in
         log_message "Stopping database container for volume backup..."
         docker stop "$db_container" >/dev/null 2>&1
         
-        db_volume="${APP_NAME}-db-data"
+        db_volume=$(compose_db_volume)
         volume_backup_dir="$temp_backup_dir/database-volume"
         mkdir -p "$volume_backup_dir"
         
@@ -4907,8 +4937,13 @@ if [ "$INCLUDE_CONFIGS" = true ]; then
     log_message "Copying application configuration files..."
 
     if command -v rsync >/dev/null 2>&1; then
-        # rsync доступен, используем его с правильными исключениями
+        # rsync доступен, используем его с правильными исключениями.
+        # Step 1 already wrote database.sql / database-volume into the target:
+        # stale copies left in $APP_DIR (e.g. by a restore) must not replace them
         rsync -av \
+            --exclude='/database.sql' \
+            --exclude='/database.sql.gz' \
+            --exclude='/database-volume/' \
             --exclude='backups/' \
             --exclude='logs/' \
             --exclude='temp/' \
@@ -5173,8 +5208,37 @@ set -e
 
 APP_NAME="__APP_NAME__"
 APP_DIR="/opt/$APP_NAME"
-DB_CONTAINER="${APP_NAME}-db"
-DB_VOLUME="${APP_NAME}-db-data"
+
+# DB container / volume names come from docker-compose.yml: a panel restored
+# under another name keeps the original container_name and volume name.
+# "${APP_NAME}-db" / "${APP_NAME}-db-data" are only the fallback.
+compose_db_container() {
+    local compose="$APP_DIR/docker-compose.yml" name=""
+    if [ -f "$compose" ]; then
+        name=$(awk '
+            match($0, /^[[:space:]]+/) && substr($0, RLENGTH + 1) ~ /^[A-Za-z0-9_.-]+-db:[[:space:]]*$/ { ind = RLENGTH; inside = 1; next }
+            inside && /^[[:space:]]*[^[:space:]#]/ { match($0, /^[[:space:]]*/); if (RLENGTH <= ind) inside = 0 }
+            inside && /^[[:space:]]+container_name:/ {
+                sub(/^[[:space:]]+container_name:[[:space:]]*/, ""); gsub(/["\047]/, ""); sub(/[[:space:]]+$/, "")
+                print; exit
+            }
+        ' "$compose" 2>/dev/null)
+    fi
+    case "$name" in *'$'*) name="" ;; esac  # unresolved ${VAR}
+    echo "${name:-${APP_NAME}-db}"
+}
+
+compose_db_volume() {
+    local compose="$APP_DIR/docker-compose.yml" vol=""
+    if [ -f "$compose" ]; then
+        vol=$(grep -E "^[[:space:]]+name:[[:space:]]*['\"]?[A-Za-z0-9_.-]+-db-data['\"]?[[:space:]]*$" "$compose" 2>/dev/null \
+            | head -1 | sed -E "s/^[[:space:]]+name:[[:space:]]*//; s/['\"]//g; s/[[:space:]]+$//")
+    fi
+    echo "${vol:-${APP_NAME}-db-data}"
+}
+
+DB_CONTAINER=$(compose_db_container)
+DB_VOLUME=$(compose_db_volume)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "==================================="
@@ -7326,6 +7390,25 @@ restore_full_from_archive() {
     return 0
 }
 
+# Stops every compose service of $1 except PostgreSQL. When the service list
+# cannot be read, everything is stopped (the DB is started again for the import).
+restore_stop_app_services() {
+    local target_dir="$1"
+    (
+        cd "$target_dir" || exit 1
+        local db_service services
+        db_service=$(get_db_service_name)
+        if services=$(docker compose config --services 2>/dev/null); then
+            services=$(printf '%s\n' "$services" | grep -vx -- "$db_service")
+            [ -z "$services" ] && exit 0
+            # shellcheck disable=SC2086
+            docker compose stop $services >/dev/null 2>&1
+        else
+            docker compose stop >/dev/null 2>&1
+        fi
+    )
+}
+
 restore_database_only() {
     local backup_file="$1"
     local backup_type="$2"
@@ -7492,6 +7575,20 @@ restore_database_only() {
             return 1
         fi
         log_restore_operation "Safety Backup" "WARNING" "User continued without a database safety dump"
+    fi
+
+    # The panel must not run while the schema is dropped and re-imported (it
+    # would write into / migrate a half-empty database). Started again by the
+    # import on success, by the rollback (services_were_running) on failure.
+    if [ "$services_were_running" = true ]; then
+        echo -e "\033[38;5;250m📝 Stopping panel services (database stays up)...\033[0m"
+        if ! restore_stop_app_services "$target_dir"; then
+            echo -e "\033[1;31m❌ Failed to stop the panel services. Nothing has been changed.\033[0m"
+            log_restore_operation "Database Only Restore" "ERROR" "Cannot stop app services"
+            (cd "$target_dir" && docker compose up -d) >/dev/null 2>&1 || true
+            rm -rf "$temp_db_dir"
+            return 1
+        fi
     fi
 
     # Step 4: Восстанавливаем БД в существующей установке (с обработкой ошибок)
@@ -11775,6 +11872,21 @@ ask_short_uuid_settings() {
     done
 }
 
+# Value of KEY in an .env file: CR (CRLF files) removed, then one pair of
+# matching surrounding quotes stripped. Quote characters inside the value stay.
+env_file_value() {
+    local file="$1" key="$2" v
+    v=$(grep -E "^${key}=" "$file" 2>/dev/null | head -1 | cut -d'=' -f2-)
+    v="${v//$'\r'/}"
+    if [ "${#v}" -ge 2 ]; then
+        case "$v" in
+            \"*\") v="${v:1:${#v}-2}" ;;
+            \'*\') v="${v:1:${#v}-2}" ;;
+        esac
+    fi
+    printf '%s' "$v"
+}
+
 install_remnawave() {
     mkdir -p "$APP_DIR"
 
@@ -11794,9 +11906,9 @@ install_remnawave() {
     # has JWT_AUTH_SECRET, whose value becomes APP_SECRET (see migrate_env_v3).
     if [ -f "$ENV_FILE" ] && docker volume inspect "${APP_NAME}-db-data" >/dev/null 2>&1; then
         local old_secret old_webhook
-        old_secret=$(grep -E "^APP_SECRET=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d "\"'")
-        [ -z "$old_secret" ] && old_secret=$(grep -E "^JWT_AUTH_SECRET=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d "\"'")
-        old_webhook=$(grep -E "^WEBHOOK_SECRET_HEADER=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d "\"'")
+        old_secret=$(env_file_value "$ENV_FILE" APP_SECRET)
+        [ -z "$old_secret" ] && old_secret=$(env_file_value "$ENV_FILE" JWT_AUTH_SECRET)
+        old_webhook=$(env_file_value "$ENV_FILE" WEBHOOK_SECRET_HEADER)
         if [ -n "$old_secret" ]; then
             APP_SECRET="$old_secret"
             colorized_echo blue "🔑 Keeping APP_SECRET from the existing .env (database is kept)"
@@ -13281,9 +13393,16 @@ uninstall_command() {
     local backup_timestamp
     backup_timestamp=$(date +%Y%m%d_%H%M%S)
     local backup_stage backup_name="${APP_NAME}_before_uninstall_${backup_timestamp}"
-    backup_stage=$(mktemp -d)
+    local archive_dir="$HOME"
+    local final_archive="$archive_dir/remnawave-backup-${APP_NAME}-before-uninstall-$backup_timestamp.tar.gz"
+    # Staged next to the archive, not in /tmp (often a small tmpfs): the copy
+    # holds the whole panel directory and the database dump
+    if ! backup_stage=$(mktemp -d "$archive_dir/.${APP_NAME}-uninstall-stage.XXXXXX"); then
+        colorized_echo red "❌ Cannot create a staging directory in $archive_dir for the safety backup"
+        colorized_echo red "Aborted, nothing has been changed"
+        exit 1
+    fi
     local backup_dir="$backup_stage/$backup_name"
-    local final_archive="$HOME/remnawave-backup-${APP_NAME}-before-uninstall-$backup_timestamp.tar.gz"
     local db_dumped=false
 
     echo
@@ -13294,10 +13413,17 @@ uninstall_command() {
 
     (umask 077; mkdir -p "$backup_dir")
 
-    # Panel files (backups/ included: uninstall deletes $APP_DIR with them)
+    # Panel files without backups/: older archives would be packed into this
+    # one; the directory itself is moved next to the archive further below
     if [ -d "$APP_DIR" ]; then
-        colorized_echo blue "📦 Backing up panel directory: $APP_DIR"
-        if cp -a "$APP_DIR/." "$backup_dir/" 2>/dev/null; then
+        colorized_echo blue "📦 Backing up panel directory: $APP_DIR (without backups/)"
+        local panel_entry panel_copy_ok=true
+        for panel_entry in "$APP_DIR"/* "$APP_DIR"/.[!.]* "$APP_DIR"/..?*; do
+            [ -e "$panel_entry" ] || continue
+            [ "$(basename "$panel_entry")" = "backups" ] && continue
+            cp -a "$panel_entry" "$backup_dir/" 2>/dev/null || panel_copy_ok=false
+        done
+        if [ "$panel_copy_ok" = true ]; then
             colorized_echo green "   ✅ Panel directory backed up"
         else
             colorized_echo yellow "   ⚠️  Some panel files could not be copied"
@@ -13435,7 +13561,26 @@ METADATA_EOF
         fi
     fi
 
-    uninstall_remnawave
+    # Local backups are not in the safety archive: move them out of $APP_DIR
+    # before it is deleted. If that fails, keep them where they are.
+    local kept_backups="" keep_backups_in_place=false
+    if [ -d "$APP_DIR/backups" ] && [ -n "$(ls -A "$APP_DIR/backups" 2>/dev/null)" ]; then
+        kept_backups="$archive_dir/${APP_NAME}-backups-before-uninstall-$backup_timestamp"
+        if mv "$APP_DIR/backups" "$kept_backups" 2>/dev/null; then
+            colorized_echo blue "📁 Local backups ($APP_DIR/backups) moved to: $kept_backups"
+        else
+            colorized_echo yellow "⚠️  Could not move $APP_DIR/backups; it is kept in place"
+            kept_backups="$APP_DIR/backups"
+            keep_backups_in_place=true
+        fi
+    fi
+
+    if [ "$keep_backups_in_place" = true ]; then
+        colorized_echo yellow "Removing $APP_DIR (except backups/)"
+        find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name backups -exec rm -rf {} + 2>/dev/null || true
+    else
+        uninstall_remnawave
+    fi
     uninstall_remnawave_docker_images
 
     local remove_volumes=false
@@ -13466,6 +13611,9 @@ METADATA_EOF
     if [ -n "$final_archive" ]; then
         echo
         colorized_echo yellow "📁 Your backup is saved at: $final_archive"
+    fi
+    if [ -n "$kept_backups" ]; then
+        colorized_echo yellow "📁 Earlier local backups (not in that archive): $kept_backups"
     fi
 }
 
@@ -15521,19 +15669,39 @@ get_installed_backend_major() {
 # compose container (the DB alone) used to count as success. A container
 # with a healthcheck must report "healthy"; one that is restart-looping never
 # passes. Leaves the last seen state in PANEL_READY_STATE.
+# Waits for the panel container after an update.
+#   0 - healthy (or running, when the image has no healthcheck)
+#   1 - still starting after $1 seconds (long migrations on major upgrades)
+#   2 - exited / dead / restart-looping / missing: it will not come up by itself
 wait_panel_container_ready() {
-    local timeout="${1:-90}" waited=0
+    local timeout="${1:-300}" waited=0 info status health restarts first_restarts=""
     PANEL_READY_STATE=""
-    while [ "$waited" -lt "$timeout" ]; do
-        PANEL_READY_STATE=$(docker inspect "$APP_NAME" \
-            --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' 2>/dev/null)
-        case "$PANEL_READY_STATE" in
-            healthy|running) return 0 ;;
+    while :; do
+        info=$(docker inspect "$APP_NAME" \
+            --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.RestartCount}}' 2>/dev/null)
+        status="" health="" restarts=""
+        read -r status health restarts <<< "$info"
+        [ -z "$first_restarts" ] && first_restarts="${restarts:-0}"
+        case "$status" in
+            ""|exited|dead|restarting)
+                PANEL_READY_STATE="${status:-missing}"
+                return 2 ;;
         esac
-        sleep 2
-        waited=$((waited + 2))
+        if [ "${restarts:-0}" != "$first_restarts" ]; then
+            PANEL_READY_STATE="restarting"
+            return 2
+        fi
+        if [ "$health" = "none" ]; then
+            PANEL_READY_STATE="$status"
+            [ "$status" = "running" ] && return 0
+        else
+            PANEL_READY_STATE="$health"
+            [ "$health" = "healthy" ] && return 0
+        fi
+        [ "$waited" -ge "$timeout" ] && return 1
+        sleep 5
+        waited=$((waited + 5))
     done
-    return 1
 }
 
 update_command() {
@@ -15877,8 +16045,19 @@ update_command() {
     # The panel container itself has to come up — any running compose
     # container (the DB alone) used to count as success.
     echo -e "\033[38;5;250m📝 Step 7:\033[0m Waiting for the panel container to become healthy..."
-    if wait_panel_container_ready 90; then
+    # Major upgrades run database migrations on first start, which can take
+    # minutes: a container that is still starting is not a failed update.
+    local panel_wait_rc=0
+    wait_panel_container_ready 300 || panel_wait_rc=$?
+    if [ "$panel_wait_rc" -eq 0 ]; then
         echo -e "\033[1;32m✅ Panel container is $PANEL_READY_STATE\033[0m"
+    elif [ "$panel_wait_rc" -eq 1 ]; then
+        echo -e "\033[1;33m⚠️  The panel container is still starting after 5 minutes (state: ${PANEL_READY_STATE:-starting})\033[0m"
+        echo -e "\033[38;5;8m   Database migrations of a major upgrade can take a while; it is not restarting.\033[0m"
+        echo -e "\033[38;5;8m   Follow it with: '\033[38;5;15msudo $APP_NAME logs\033[38;5;8m' and check '\033[38;5;15msudo $APP_NAME status\033[38;5;8m'\033[0m"
+        echo -e "\033[38;5;8m   The safety backup taken before the update is under $APP_DIR/backups/\033[0m"
+        strict_violation_exit_code || exit 1
+        return 0
     else
         echo -e "\033[1;31m❌ The panel container did not come up (state: ${PANEL_READY_STATE:-missing})\033[0m"
         echo -e "\033[38;5;8m   Logs:   '\033[38;5;15msudo $APP_NAME logs\033[38;5;8m'\033[0m"
