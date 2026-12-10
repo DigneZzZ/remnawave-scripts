@@ -739,6 +739,12 @@ stage_and_swap_xray() {
 
     if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$zip.dgst" "$url.dgst" 2>/dev/null; then
         expected=$(sed -n 's/^SHA2-256=[[:space:]]*\([0-9A-Fa-f]\{64\}\).*/\1/p' "$zip.dgst" | head -n1 | tr 'A-F' 'a-f')
+        # The .dgst exists but has no usable SHA2-256 line: fail closed rather
+        # than silently skipping verification. (A missing .dgst — 404 — only warns.)
+        if [ -z "$expected" ]; then
+            colorized_echo red "❌ $zip_name.dgst was downloaded but contains no SHA2-256 checksum; not installing."
+            return 1
+        fi
     fi
     if [ -n "$expected" ]; then
         actual=$(file_sha256 "$zip" | tr 'A-F' 'a-f')
@@ -770,7 +776,15 @@ stage_and_swap_xray() {
     mkdir -p "$DATA_DIR" || return 1
     if [ -f "$XRAY_FILE" ]; then
         had_previous=true
-        cp -p "$XRAY_FILE" "$XRAY_FILE.bak" || return 1
+        # Reinstalling the same version must not overwrite the last known-good
+        # different build in xray.bak with an identical copy.
+        local current_version=""
+        current_version=$("$XRAY_FILE" version 2>/dev/null | head -n1 | awk '{print $2}') || current_version=""
+        if [ -f "$XRAY_FILE.bak" ] && [ -n "$new_version" ] && [ "$current_version" = "$new_version" ]; then
+            colorized_echo gray "   Same version already installed; keeping the existing $XRAY_FILE.bak"
+        else
+            cp -p "$XRAY_FILE" "$XRAY_FILE.bak" || return 1
+        fi
     else
         rm -f "$XRAY_FILE.bak"
     fi
@@ -810,10 +824,14 @@ install_xray_release() {
     local version="$1" work rc=0
     XRAY_INSTALLED_VERSION=""
     work=$(mktemp -d "${TMPDIR:-/tmp}/remnanode-xray.XXXXXX") || return 1
+    # Keep whatever INT/TERM traps the caller had and put them back afterwards.
+    local saved_traps
+    saved_traps=$(trap -p INT TERM)
     # shellcheck disable=SC2064  # expand $work now: it is local to this call
     trap "rm -rf '$work'; exit 130" INT TERM
     stage_and_swap_xray "$version" "$work" || rc=$?
     trap - INT TERM
+    [ -n "$saved_traps" ] && eval "$saved_traps"
     rm -rf "$work"
     return "$rc"
 }
@@ -925,49 +943,20 @@ EOL
             colorized_echo blue "Migrated commented volume: $OLD_LOG_DIR -> $LOG_DIR"
         fi
 
-        local service_indent=$(get_service_property_indentation "$COMPOSE_FILE")
-        local indent_type=""
-        if [[ "$service_indent" =~ $'\t' ]]; then
-            indent_type=$'\t'
+        # Add the logs mount to the remnawave/node service only (an existing
+        # one is replaced, not duplicated; a "# volumes:" key is uncommented).
+        local logs_add logs_drop
+        logs_add=$(mktemp) && logs_drop=$(mktemp) || { colorized_echo red "mktemp failed"; return; }
+        echo "$LOG_DIR:$LOG_DIR" > "$logs_add"
+        echo "$LOG_DIR:$LOG_DIR" > "$logs_drop"
+        if node_compose_edit_volumes "$COMPOSE_FILE" "$logs_add" "$logs_drop"; then
+            colorized_echo green "Logs volume mounted in the node service"
         else
-            indent_type="  "
+            colorized_echo red "No service with the remnawave/node image found in $COMPOSE_FILE"
+            rm -f "$logs_add" "$logs_drop"
+            return
         fi
-        local volume_item_indent="${service_indent}${indent_type}"
-        
-
-        local escaped_service_indent=$(escape_for_sed "$service_indent")
-        local escaped_volume_item_indent=$(escape_for_sed "$volume_item_indent")
-        
-
-        if grep -q "^${escaped_service_indent}volumes:" "$COMPOSE_FILE"; then
-            # Check for UNCOMMENTED volume line (not starting with #)
-            if grep -qE "^[[:space:]]*-[[:space:]]*${LOG_DIR}:${LOG_DIR}" "$COMPOSE_FILE"; then
-                colorized_echo yellow "Logs volume already exists in volumes section"
-            # Check for COMMENTED volume line and uncomment it
-            elif grep -qE "^[[:space:]]*#[[:space:]]*-[[:space:]]*${LOG_DIR}:${LOG_DIR}" "$COMPOSE_FILE"; then
-                sed -i "s|^\\([[:space:]]*\\)#[[:space:]]*\\(-[[:space:]]*${LOG_DIR}:${LOG_DIR}\\)|\\1\\2|g" "$COMPOSE_FILE"
-                colorized_echo green "Uncommented logs volume line"
-            else
-                sed -i "/^${escaped_service_indent}volumes:/a\\${volume_item_indent}- $LOG_DIR:$LOG_DIR" "$COMPOSE_FILE"
-                colorized_echo green "Added logs volume to existing volumes section"
-            fi
-        elif grep -q "^${escaped_service_indent}# volumes:" "$COMPOSE_FILE"; then
-            # Uncomment the volumes: key
-            sed -i "s|^${escaped_service_indent}# volumes:|${service_indent}volumes:|g" "$COMPOSE_FILE"
-
-            # Check for commented LOG_DIR line with flexible whitespace matching
-            if grep -qE "^[[:space:]]*#[[:space:]]*-[[:space:]]*${LOG_DIR}:${LOG_DIR}" "$COMPOSE_FILE"; then
-                sed -i "s|^\\([[:space:]]*\\)#[[:space:]]*\\(-[[:space:]]*${LOG_DIR}:${LOG_DIR}\\)|\\1\\2|g" "$COMPOSE_FILE"
-                colorized_echo green "Uncommented volumes section and logs volume line"
-            else
-                sed -i "/^${escaped_service_indent}volumes:/a\\${volume_item_indent}- $LOG_DIR:$LOG_DIR" "$COMPOSE_FILE"
-                colorized_echo green "Uncommented volumes section and added logs volume line"
-            fi
-        else
-            sed -i "/^${escaped_service_indent}restart: always/a\\${service_indent}volumes:\\n${volume_item_indent}- $LOG_DIR:$LOG_DIR" "$COMPOSE_FILE"
-            colorized_echo green "Added new volumes section with logs volume"
-        fi
-        
+        rm -f "$logs_add" "$logs_drop"
 
         colorized_echo blue "Validating docker-compose.yml..."
         if validate_compose_file "$COMPOSE_FILE"; then
@@ -3959,6 +3948,103 @@ get_indentation_from_compose() {
 }
 
 # Обновленная функция для получения отступа для свойств сервиса
+# Print "<first line> <last non-blank line>" of the compose service whose image
+# is remnawave/node. Prints nothing when there is no such service.
+find_node_service_range() {
+    awk '
+        function close_svc(e) {
+            if (cur && cur_is_node && !done) { print cur, e; done = 1 }
+        }
+        /^services:[[:space:]]*$/ { ins = 1; next }
+        ins && /^[^[:space:]#]/ { close_svc(last); ins = 0; next }
+        ins {
+            if ($0 ~ /^[[:space:]]+[A-Za-z0-9_.-]+:[[:space:]]*$/) {
+                ind = $0; sub(/[^[:space:]].*/, "", ind)
+                if (sind == "") sind = ind
+                if (ind == sind) { close_svc(last); cur = NR; cur_is_node = 0 }
+            }
+            if (cur && $0 ~ /^[[:space:]]+image:[[:space:]]*["\047]?[^[:space:]]*remnawave\/node/) cur_is_node = 1
+            if ($0 !~ /^[[:space:]]*$/) last = NR
+        }
+        END { if (ins) close_svc(last) }
+    ' "$1"
+}
+
+# Edit the `volumes:` list of the remnawave/node service ONLY; other services
+# in the same compose file are never touched.
+#   node_compose_edit_volumes <compose> <add_file> <drop_file>
+#   add_file  — "host:container" mounts to add (one per line, may be empty)
+#   drop_file — literal substrings; volume items of the node service that
+#               contain any of them are removed first (may be empty)
+# Adding uncomments a "# volumes:" key or creates the key at the end of the
+# service. When nothing is added and the list ends up empty, the key is
+# commented out. Returns 1 when there is no remnawave/node service.
+node_compose_edit_volumes() {
+    local compose="$1" add_file="$2" drop_file="$3"
+    local range svc_start svc_end prop_indent item_indent out
+    range=$(find_node_service_range "$compose")
+    [ -n "$range" ] || return 1
+    svc_start=${range% *}
+    svc_end=${range#* }
+
+    prop_indent=$(sed -n "$((svc_start + 1)),${svc_end}p" "$compose" \
+        | grep -vE '^[[:space:]]*(#|$)' | head -n1 | sed 's/[^[:space:]].*//')
+    [ -n "$prop_indent" ] || prop_indent="    "
+    if [[ "$prop_indent" == *$'\t'* ]]; then
+        item_indent="${prop_indent}"$'\t'
+    else
+        item_indent="${prop_indent}  "
+    fi
+
+    out=$(mktemp) || return 1
+    awk -v s="$svc_start" -v e="$svc_end" -v pi="$prop_indent" -v ii="$item_indent" \
+        -v addf="$add_file" -v dropf="$drop_file" '
+        BEGIN {
+            if (addf != "") while ((getline l < addf) > 0) if (l != "") { add = add ii "- " l "\n"; nadd++ }
+            if (dropf != "") while ((getline l < dropf) > 0) if (l != "") drops[++nd] = l
+        }
+        function is_drop(line,   i) {
+            if (line !~ /^[[:space:]]*-[[:space:]]/) return 0
+            for (i = 1; i <= nd; i++) if (index(line, drops[i])) return 1
+            return 0
+        }
+        function trimmed(x) { sub(/[[:space:]]+$/, "", x); return x }
+        { lines[NR] = $0 }
+        END {
+            # Pass 1: locate the volumes key of the node service.
+            key = 0; commented = 0
+            for (n = s; n <= e; n++) {
+                t = trimmed(lines[n])
+                if (t == pi "volumes:") { key = n; break }
+                if (t ~ ("^" pi "#[[:space:]]*volumes:$")) { key = n; commented = 1; break }
+            }
+            # Count the items that survive dropping (active key only).
+            kept = 0
+            if (key && !commented)
+                for (n = key + 1; n <= e; n++) {
+                    if (lines[n] ~ /^[[:space:]]*(#|$)/) continue
+                    ind = lines[n]; sub(/[^[:space:]].*/, "", ind)
+                    if (length(ind) <= length(pi)) break
+                    if (!is_drop(lines[n])) kept++
+                }
+            for (n = 1; n <= NR; n++) {
+                line = lines[n]
+                if (n >= s && n <= e) {
+                    if (n > key && key && is_drop(line)) continue
+                    if (n == key) {
+                        if (nadd) { print pi "volumes:"; printf "%s", add; continue }
+                        if (!commented && kept == 0) { print pi "# volumes:"; continue }
+                    }
+                }
+                print line
+                if (n == e && nadd && !key) { print pi "volumes:"; printf "%s", add }
+            }
+        }
+    ' "$compose" > "$out" || { rm -f "$out"; return 1; }
+    cat "$out" > "$compose" || { rm -f "$out"; return 1; }
+    rm -f "$out"
+}
+
 get_service_property_indentation() {
     local compose_file="$1"
     local base_indent=$(get_indentation_from_compose "$compose_file")
@@ -4042,78 +4128,23 @@ update_core_command() {
     fi
     
 
-    local service_indent=$(get_service_property_indentation "$COMPOSE_FILE")
-    
-
-    local indent_type=""
-    if [[ "$service_indent" =~ $'\t' ]]; then
-        indent_type=$'\t'
-    else
-        indent_type="  "
+    # Mount the external Xray (and geo files) into the remnawave/node service
+    # only; any previous Xray/geo mounts of that service are replaced.
+    local mounts_add mounts_drop
+    mounts_add=$(mktemp) && mounts_drop=$(mktemp) || { colorized_echo red "mktemp failed"; exit 1; }
+    echo "$XRAY_FILE:/usr/local/bin/xray" > "$mounts_add"
+    [ -f "$GEOIP_FILE" ] && echo "$GEOIP_FILE:/usr/local/share/xray/geoip.dat" >> "$mounts_add"
+    [ -f "$GEOSITE_FILE" ] && echo "$GEOSITE_FILE:/usr/local/share/xray/geosite.dat" >> "$mounts_add"
+    printf '%s\n' "$XRAY_FILE" ":/usr/local/bin/xray" "geoip.dat" "geosite.dat" > "$mounts_drop"
+    if ! node_compose_edit_volumes "$COMPOSE_FILE" "$mounts_add" "$mounts_drop"; then
+        rm -f "$mounts_add" "$mounts_drop"
+        colorized_echo red "No service with the remnawave/node image found in $COMPOSE_FILE"
+        restore_backup "$backup_file" "$COMPOSE_FILE"
+        exit 1
     fi
-    local volume_item_indent="${service_indent}${indent_type}"
-    
+    rm -f "$mounts_add" "$mounts_drop"
+    colorized_echo green "Updated Xray volumes of the node service"
 
-    local escaped_service_indent=$(escape_for_sed "$service_indent")
-    local escaped_volume_item_indent=$(escape_for_sed "$volume_item_indent")
-
-    if grep -q "^${escaped_service_indent}volumes:" "$COMPOSE_FILE"; then
-        # Remove existing xray-related volumes using # as delimiter to avoid issues with / in paths
-        sed -i "\#$XRAY_FILE#d" "$COMPOSE_FILE"
-        sed -i "\#geoip\.dat#d" "$COMPOSE_FILE"
-        sed -i "\#geosite\.dat#d" "$COMPOSE_FILE"
-        
-        # Create temporary file with volume mounts
-        temp_volumes=$(mktemp)
-        echo "${volume_item_indent}- $XRAY_FILE:/usr/local/bin/xray" > "$temp_volumes"
-        if [ -f "$GEOIP_FILE" ]; then
-            echo "${volume_item_indent}- $GEOIP_FILE:/usr/local/share/xray/geoip.dat" >> "$temp_volumes"
-        fi
-        if [ -f "$GEOSITE_FILE" ]; then
-            echo "${volume_item_indent}- $GEOSITE_FILE:/usr/local/share/xray/geosite.dat" >> "$temp_volumes"
-        fi
-        
-        # Insert volumes after the volumes: line
-        sed -i "/^${escaped_service_indent}volumes:/r $temp_volumes" "$COMPOSE_FILE"
-        rm "$temp_volumes"
-        colorized_echo green "Updated Xray volumes in existing volumes section"
-        
-    elif grep -q "^${escaped_service_indent}# volumes:" "$COMPOSE_FILE"; then
-        sed -i "s|^${escaped_service_indent}# volumes:|${service_indent}volumes:|g" "$COMPOSE_FILE"
-        
-        # Create temporary file with volume mounts
-        temp_volumes=$(mktemp)
-        echo "${volume_item_indent}- $XRAY_FILE:/usr/local/bin/xray" > "$temp_volumes"
-        if [ -f "$GEOIP_FILE" ]; then
-            echo "${volume_item_indent}- $GEOIP_FILE:/usr/local/share/xray/geoip.dat" >> "$temp_volumes"
-        fi
-        if [ -f "$GEOSITE_FILE" ]; then
-            echo "${volume_item_indent}- $GEOSITE_FILE:/usr/local/share/xray/geosite.dat" >> "$temp_volumes"
-        fi
-        
-        # Insert volumes after the volumes: line
-        sed -i "/^${escaped_service_indent}volumes:/r $temp_volumes" "$COMPOSE_FILE"
-        rm "$temp_volumes"
-        colorized_echo green "Uncommented volumes section and added Xray volumes"
-        
-    else
-        # Create temporary file with volumes section
-        temp_volumes=$(mktemp)
-        echo "${service_indent}volumes:" > "$temp_volumes"
-        echo "${volume_item_indent}- $XRAY_FILE:/usr/local/bin/xray" >> "$temp_volumes"
-        if [ -f "$GEOIP_FILE" ]; then
-            echo "${volume_item_indent}- $GEOIP_FILE:/usr/local/share/xray/geoip.dat" >> "$temp_volumes"
-        fi
-        if [ -f "$GEOSITE_FILE" ]; then
-            echo "${volume_item_indent}- $GEOSITE_FILE:/usr/local/share/xray/geosite.dat" >> "$temp_volumes"
-        fi
-        
-        # Insert volumes section after restart: always
-        sed -i "/^${escaped_service_indent}restart: always/r $temp_volumes" "$COMPOSE_FILE"
-        rm "$temp_volumes"
-        colorized_echo green "Added new volumes section with Xray volumes"
-    fi
-    
     # Show what was mounted
     colorized_echo blue "Mounted volumes:"
     colorized_echo green "  ✅ xray → /usr/local/bin/xray"
@@ -4179,60 +4210,19 @@ restore_to_container_default() {
         exit 1
     fi
     
-    local service_indent=$(get_service_property_indentation "$COMPOSE_FILE")
-    local escaped_service_indent=$(escape_for_sed "$service_indent")
-    
-    # Get the indent type for volume items
-    local indent_type=""
-    if [[ "$service_indent" =~ $'\t' ]]; then
-        indent_type=$'\t'
-    else
-        indent_type="  "
-    fi
-    local volume_item_indent="${service_indent}${indent_type}"
-    local escaped_volume_item_indent=$(escape_for_sed "$volume_item_indent")
-    
-    # Remove xray-related volume mounts using # as delimiter
+    # Remove the external Xray/geo mounts from the remnawave/node service only;
+    # if its volumes list ends up empty, the key is commented out.
     colorized_echo blue "Removing external Xray volume mounts..."
-    sed -i "\#$XRAY_FILE#d" "$COMPOSE_FILE"
-    sed -i "\#geoip\.dat#d" "$COMPOSE_FILE"
-    sed -i "\#geosite\.dat#d" "$COMPOSE_FILE"
-    
-    # Check if volumes section is now empty and comment it out
-    if grep -q "^${escaped_service_indent}volumes:" "$COMPOSE_FILE"; then
-        # Count remaining volume items (lines starting with volume_item_indent and -)
-        # We need to count lines between 'volumes:' and the next service-level property
-        local temp_file=$(mktemp)
-        local in_volumes=false
-        local volume_count=0
-        
-        while IFS= read -r line; do
-            # Check if we're entering the volumes section
-            if [[ "$line" =~ ^${service_indent}volumes:[[:space:]]*$ ]]; then
-                in_volumes=true
-                continue
-            fi
-            
-            # If we're in volumes section
-            if [ "$in_volumes" = true ]; then
-                # Check if this is a volume item
-                if [[ "$line" =~ ^${volume_item_indent}-[[:space:]] ]]; then
-                    volume_count=$((volume_count + 1))
-                # Check if we've exited the volumes section (found another service property or service)
-                elif [[ "$line" =~ ^${service_indent}[a-zA-Z_] ]] || [[ "$line" =~ ^[[:space:]]*[a-zA-Z_][a-zA-Z0-9_-]*:[[:space:]]*$ ]]; then
-                    break
-                fi
-            fi
-        done < "$COMPOSE_FILE"
-        
-        rm -f "$temp_file"
-        
-        if [ "$volume_count" -eq 0 ]; then
-            colorized_echo blue "No volumes left, commenting out volumes section..."
-            sed -i "s|^${escaped_service_indent}volumes:|${service_indent}# volumes:|g" "$COMPOSE_FILE"
-        fi
+    local mounts_drop
+    mounts_drop=$(mktemp) || { colorized_echo red "mktemp failed"; exit 1; }
+    printf '%s\n' "$XRAY_FILE" ":/usr/local/bin/xray" "geoip.dat" "geosite.dat" > "$mounts_drop"
+    if ! node_compose_edit_volumes "$COMPOSE_FILE" "" "$mounts_drop"; then
+        rm -f "$mounts_drop"
+        colorized_echo red "No service with the remnawave/node image found in $COMPOSE_FILE"
+        exit 1
     fi
-    
+    rm -f "$mounts_drop"
+
     # Validate the docker-compose file
     colorized_echo blue "Validating docker-compose.yml..."
     if validate_compose_file "$COMPOSE_FILE"; then
@@ -4283,62 +4273,130 @@ check_editor() {
     fi
 }
 
-xray_log_out() {
+# Where the node writes Xray's output.
+#   node >= 2.8.0 (s6-overlay): s6-rc service "xray" runs rw-core with
+#     `exec 2>&1`, and the "xray-log" consumer runs
+#     `s6-log -b n0 s10485760 /var/log/xray` — stdout and stderr go to ONE
+#     file, /var/log/xray/current, rotated at 10 MB with no archives kept.
+#     (The image's own `xlogs` / `xerrors` helpers both tail that file.)
+#   node < 2.8.0 (supervisord): /var/log/supervisor/xray.out.log and
+#     /var/log/supervisor/xray.err.log.
+# Prints "s6 <file>" or "supervisor <out> <err>"; returns 1 if neither exists.
+XRAY_S6_LOG="/var/log/xray/current"
+XRAY_SUPERVISOR_OUT_LOG="/var/log/supervisor/xray.out.log"
+XRAY_SUPERVISOR_ERR_LOG="/var/log/supervisor/xray.err.log"
+detect_xray_log_layout() {
+    if docker exec "$APP_NAME" test -f "$XRAY_S6_LOG" 2>/dev/null; then
+        echo "s6 $XRAY_S6_LOG"
+    elif docker exec "$APP_NAME" test -d /var/log/supervisor 2>/dev/null; then
+        echo "supervisor $XRAY_SUPERVISOR_OUT_LOG $XRAY_SUPERVISOR_ERR_LOG"
+    elif docker exec "$APP_NAME" test -d /var/log/xray 2>/dev/null; then
+        # s6 image, Xray has not written anything yet
+        echo "s6 $XRAY_S6_LOG"
+    else
+        return 1
+    fi
+}
+
+# Lines that are warnings/errors in Xray's text log ("[Warning]", "[Error]")
+# plus Go panics/fatal exits, which have no level tag.
+XRAY_ERROR_PATTERN='\[(Error|Warning)\]|^panic:|^fatal error:|^goroutine [0-9]+ \['
+
+xray_logs_preflight() {
     if ! is_remnanode_installed; then
         colorized_echo red "RemnaNode not installed!"
         exit 1
     fi
     detect_compose
-
     if ! is_remnanode_up; then
         colorized_echo red "RemnaNode is not running. Start it first with 'remnanode up'"
         exit 1
     fi
+}
 
-    # Check if log file exists
-    if ! docker exec $APP_NAME test -f /var/log/supervisor/xray.out.log 2>/dev/null; then
-        colorized_echo yellow "⚠️  Xray output log file not found yet."
-        colorized_echo gray "   The log file will be created when Xray generates output."
+xray_log_out() {
+    xray_logs_preflight
+
+    local layout file
+    if ! layout=$(detect_xray_log_layout); then
+        colorized_echo yellow "⚠️  Xray log location not found in the container."
+        colorized_echo gray "   Check container logs instead: $APP_NAME logs"
+        return 0
+    fi
+    set -- $layout
+    file="$2"
+
+    if ! docker exec "$APP_NAME" test -f "$file" 2>/dev/null; then
+        colorized_echo yellow "⚠️  Xray log file not found yet ($file)."
+        colorized_echo gray "   It is created when Xray writes its first line."
         colorized_echo gray "   Try again later or check container logs: $APP_NAME logs"
         return 0
     fi
 
-    colorized_echo blue "📤 Following Xray output logs (Ctrl+C to exit)..."
+    if [ "$1" = "s6" ]; then
+        colorized_echo blue "📤 Following Xray logs — output and errors in one file (Ctrl+C to exit)..."
+        colorized_echo gray "   $file (rotated at 10 MB). Errors only: $APP_NAME xray-log-err"
+    else
+        colorized_echo blue "📤 Following Xray output logs (Ctrl+C to exit)..."
+    fi
     echo
-    docker exec -it $APP_NAME tail -n 100 -f /var/log/supervisor/xray.out.log
+    docker exec -it "$APP_NAME" tail -n 100 -f "$file"
 }
 
 xray_log_err() {
-    if ! is_remnanode_installed; then
-        colorized_echo red "RemnaNode not installed!"
-        exit 1
-    fi
-    
-    detect_compose
- 
-    if ! is_remnanode_up; then
-        colorized_echo red "RemnaNode is not running. Start it first with 'remnanode up'"
-        exit 1
-    fi
+    xray_logs_preflight
 
-    # Check if log file exists
-    if ! docker exec $APP_NAME test -f /var/log/supervisor/xray.err.log 2>/dev/null; then
-        colorized_echo yellow "⚠️  Xray error log file not found yet."
-        colorized_echo gray "   The log file will be created when Xray generates errors."
-        colorized_echo green "   ✅ No errors is good news!"
+    local layout
+    if ! layout=$(detect_xray_log_layout); then
+        colorized_echo yellow "⚠️  Xray log location not found in the container."
+        colorized_echo gray "   Check container logs instead: $APP_NAME logs"
+        return 0
+    fi
+    set -- $layout
+
+    if [ "$1" = "supervisor" ]; then
+        local file="$3"
+        if ! docker exec "$APP_NAME" test -f "$file" 2>/dev/null; then
+            colorized_echo yellow "⚠️  Xray error log file not found yet."
+            colorized_echo gray "   The log file will be created when Xray generates errors."
+            colorized_echo green "   ✅ No errors is good news!"
+            return 0
+        fi
+        local log_size
+        log_size=$(docker exec "$APP_NAME" stat -c%s "$file" 2>/dev/null || echo "0")
+        if [ "$log_size" = "0" ]; then
+            colorized_echo green "✅ Xray error log is empty - no errors recorded!"
+            return 0
+        fi
+        colorized_echo blue "📥 Following Xray error logs (Ctrl+C to exit)..."
+        echo
+        docker exec -it "$APP_NAME" tail -n 100 -f "$file"
         return 0
     fi
 
-    # Check if log file is empty
-    local log_size=$(docker exec $APP_NAME stat -c%s /var/log/supervisor/xray.err.log 2>/dev/null || echo "0")
-    if [ "$log_size" = "0" ]; then
-        colorized_echo green "✅ Xray error log is empty - no errors recorded!"
+    # s6: one combined file — show only warning/error lines from it
+    local file="$2"
+    if ! docker exec "$APP_NAME" test -f "$file" 2>/dev/null; then
+        colorized_echo yellow "⚠️  Xray log file not found yet ($file)."
+        colorized_echo green "   ✅ Nothing logged, so no errors either."
         return 0
     fi
 
-    colorized_echo blue "📥 Following Xray error logs (Ctrl+C to exit)..."
+    local recent
+    recent=$(docker exec "$APP_NAME" cat "$file" 2>/dev/null | grep -E "$XRAY_ERROR_PATTERN" | tail -n 100) || true
+    if [ -z "$recent" ]; then
+        colorized_echo green "✅ No warnings or errors in the current Xray log."
+        colorized_echo gray "   Following new ones (Ctrl+C to exit)..."
+    else
+        colorized_echo blue "📥 Xray warnings/errors from $file, then following new ones (Ctrl+C to exit)..."
+        echo
+        printf '%s\n' "$recent"
+    fi
     echo
-    docker exec -it $APP_NAME tail -n 100 -f /var/log/supervisor/xray.err.log
+    # -t (no -i): Ctrl+C closes the pty, so tail inside the container exits too.
+    # tr strips the CR the pty adds; the filter runs on the host (GNU grep).
+    docker exec -t "$APP_NAME" tail -n 0 -f "$file" \
+        | tr -d '\r' | grep --line-buffered -E "$XRAY_ERROR_PATTERN" || true
 }
 
 edit_command() {
@@ -4785,8 +4843,8 @@ usage() {
 
     echo -e "\033[1;37m📊 Monitoring & Logs:\033[0m"
     printf "   \033[38;5;244m%-18s\033[0m %s\n" "logs" "📋 View container logs"
-    printf "   \033[38;5;244m%-18s\033[0m %s\n" "xray-log-out" "📤 View Xray output logs"
-    printf "   \033[38;5;244m%-18s\033[0m %s\n" "xray-log-err" "📥 View Xray error logs"
+    printf "   \033[38;5;244m%-18s\033[0m %s\n" "xray-log-out" "📤 View Xray logs (all output)"
+    printf "   \033[38;5;244m%-18s\033[0m %s\n" "xray-log-err" "📥 View Xray warnings and errors"
     printf "   \033[38;5;244m%-18s\033[0m %s\n" "setup-logs" "🗂️  Setup log rotation"
     echo
 
@@ -5076,8 +5134,8 @@ main_menu() {
         echo -e "\033[1;37m📊 Monitoring & Logs:\033[0m"
         echo -e "   \033[38;5;15m6)\033[0m 📊 Show node status"
         echo -e "   \033[38;5;15m7)\033[0m 📋 View container logs"
-        echo -e "   \033[38;5;15m8)\033[0m 📤 View Xray output logs"
-        echo -e "   \033[38;5;15m9)\033[0m 📥 View Xray error logs"
+        echo -e "   \033[38;5;15m8)\033[0m 📤 View Xray logs (all output)"
+        echo -e "   \033[38;5;15m9)\033[0m 📥 View Xray warnings and errors"
         echo
         echo -e "\033[1;37m⚙️  Updates & Configuration:\033[0m"
         echo -e "   \033[38;5;15m10)\033[0m 🔄 Update RemnaNode"

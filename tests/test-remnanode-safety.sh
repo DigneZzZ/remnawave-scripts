@@ -161,6 +161,7 @@ make_release() {
         good) printf 'MD5= 0\nSHA1= 0\nSHA2-256= %s\nSHA2-512= 0\n' "$sum" > "$RELEASES/$tag/Xray-linux-64.zip.dgst" ;;
         bad)  printf 'SHA2-256= %064d\n' 0 > "$RELEASES/$tag/Xray-linux-64.zip.dgst" ;;
         none) rm -f "$RELEASES/$tag/Xray-linux-64.zip.dgst" ;;
+        junk) printf '<html>not a digest</html>\n' > "$RELEASES/$tag/Xray-linux-64.zip.dgst" ;;
     esac
 }
 
@@ -179,6 +180,30 @@ make_release v26.8.8 'echo "Xray 26.8.8"' none
 # Runs from the temp dir, fails once it is in $DATA_DIR: exercises rollback
 # after the swap.
 make_release v26.9.9 'case "$0" in */data/*) exit 1 ;; esac; echo "Xray 26.9.9"'
+
+make_release v26.10.10 'echo "Xray 26.10.10"' junk
+
+install_old
+out=$(install_xray_release v26.10.10 2>&1); rc=$?
+it "a .dgst without a SHA2-256 line fails closed"
+assert_rc "$rc" 1
+it "and the current binary is untouched"
+assert_contains "$("$XRAY_FILE" version)" '1.0.0'
+
+install_old
+install_xray_release v26.1.1 >/dev/null 2>&1
+out=$(install_xray_release v26.1.1 2>&1)
+it "reinstalling the same version keeps the older build in xray.bak"
+assert_contains "$("$XRAY_FILE.bak")" '1.0.0'
+it "and says so"
+assert_contains "$out" 'keeping the existing'
+
+install_old
+trap 'echo caller-trap' INT
+install_xray_release v26.1.1 >/dev/null 2>&1
+it "the caller's INT trap is restored after the install"
+assert_contains "$(trap -p INT)" 'caller-trap'
+trap - INT
 
 install_old
 # A stale archive from an older run must never be what gets installed.
@@ -264,7 +289,8 @@ if [ "${GNU_SED_MISSING:-}" = true ]; then
     echo "  (skipping restore_to_container_default: GNU sed not available)"
 else
     for fn in restore_to_container_default create_backup restore_backup cleanup_old_backups \
-              get_service_property_indentation get_indentation_from_compose escape_for_sed; do
+              get_service_property_indentation get_indentation_from_compose escape_for_sed \
+              find_node_service_range node_compose_edit_volumes; do
         load_node_function "$fn"
     done
     check_running_as_root() { :; }
@@ -293,6 +319,49 @@ EOF
     assert_not_contains "$(cat "$COMPOSE_FILE")" "$XRAY_FILE"
     it "other volumes are kept and the section stays active"
     assert_contains "$(cat "$COMPOSE_FILE")" "    volumes:"
+
+    # Multi-service compose: only the remnawave/node service is edited.
+    cat > "$COMPOSE_FILE" <<EOF
+services:
+  caddy:
+    image: caddy:2
+    restart: always
+    volumes:
+      - /srv/geoip.dat:/data/geoip.dat
+  remnanode:
+    container_name: remnanode
+    image: remnawave/node:latest
+    restart: always
+    volumes:
+      - $XRAY_FILE:/usr/local/bin/xray
+      - $GEOIP_FILE:/usr/local/share/xray/geoip.dat
+EOF
+    out=$( set -e; restore_to_container_default <<< 'n' 2>&1; echo "finished" )
+    it "multi-service compose: the other service's geoip mount is kept"
+    assert_contains "$(cat "$COMPOSE_FILE")" "/srv/geoip.dat:/data/geoip.dat"
+    it "multi-service compose: the other service's volumes key stays active"
+    assert_eq "$(grep -c '^    volumes:' "$COMPOSE_FILE")" "1"
+    it "multi-service compose: the node's now-empty volumes key is commented out"
+    assert_contains "$(cat "$COMPOSE_FILE")" "    # volumes:"
+    it "multi-service compose: the node's Xray mount is gone"
+    assert_not_contains "$(cat "$COMPOSE_FILE")" "$XRAY_FILE"
+
+    # Adding mounts goes to the node service only (core-update / setup-logs path)
+    add=$(mktemp); drop=$(mktemp)
+    echo "$XRAY_FILE:/usr/local/bin/xray" > "$add"
+    printf '%s\n' "$XRAY_FILE" ":/usr/local/bin/xray" geoip.dat geosite.dat > "$drop"
+    node_compose_edit_volumes "$COMPOSE_FILE" "$add" "$drop"
+    node_compose_edit_volumes "$COMPOSE_FILE" "$add" "$drop"
+    it "adding twice leaves exactly one Xray mount"
+    assert_eq "$(grep -c ':/usr/local/bin/xray' "$COMPOSE_FILE")" "1"
+    it "the Xray mount lands under the node service"
+    assert_eq "$(awk '/^  remnanode:/{n=1} n && /usr\/local\/bin\/xray/{print "yes"; exit}' "$COMPOSE_FILE")" "yes"
+    it "the other service still has its own mount"
+    assert_contains "$(cat "$COMPOSE_FILE")" "/srv/geoip.dat:/data/geoip.dat"
+    printf 'services:\n  web:\n    image: nginx\n' > "$SANDBOX/nonode.yml"
+    it "no remnawave/node service: the helper refuses"
+    if node_compose_edit_volumes "$SANDBOX/nonode.yml" "$add" ""; then fail "edited a file without a node service"; else pass; fi
+    rm -f "$add" "$drop"
 fi
 
 # ---------------------------------------------------------------------------
@@ -422,5 +491,80 @@ it "a panel compose file is not accepted as a node install"
 is_node_compose_file "$SANDBOX/panel.yml"; assert_rc "$?" 1
 it "a node compose file is accepted"
 is_node_compose_file "$REMNANODE_DIR/docker-compose.yml"; assert_success "$?"
+
+# ---------------------------------------------------------------------------
+# xray-log-out / xray-log-err: s6-overlay (node >= 2.8.0) vs supervisord
+# ---------------------------------------------------------------------------
+for f in detect_xray_log_layout xray_logs_preflight xray_log_out xray_log_err; do
+    load_node_function "$f"
+done
+eval "$(grep -E '^XRAY_(S6_LOG|SUPERVISOR_OUT_LOG|SUPERVISOR_ERR_LOG|ERROR_PATTERN)=' "$NODE_SCRIPT")"
+is_remnanode_installed() { return 0; }
+is_remnanode_up() { return 0; }
+detect_compose() { :; }
+APP_NAME=remnanode
+CROOT="$SANDBOX/container"     # stands in for the container filesystem
+DLOG="$SANDBOX/docker-exec.log"
+docker() {
+    [ "$1" = exec ] || return 1
+    shift
+    while [ "${1#-}" != "$1" ]; do shift; done   # -it / -t
+    shift                                        # container name
+    echo "$*" >> "$DLOG"
+    case "$1" in
+        test) [ "$2" = -f ] && [ -f "$CROOT$3" ] && return 0
+              [ "$2" = -d ] && [ -d "$CROOT$3" ] && return 0; return 1 ;;
+        cat)  cat "$CROOT$2" ;;
+        stat) wc -c < "$CROOT${*: -1}" | tr -d ' ' ;;
+        tail) # "follow" = print what is there, then stop
+              local f="${*: -1}"; [ "$2" = "-n" ] && [ "$3" = 0 ] && { printf 'NEW [Error] after follow\r\n'; return 0; }
+              cat "$CROOT$f" ;;
+    esac
+}
+
+rm -rf "$CROOT"; mkdir -p "$CROOT/var/log/xray"; : > "$DLOG"
+cat > "$CROOT/var/log/xray/current" <<'LOG'
+2026/12/10 10:00:00.000001 [Info] core: Xray 26.10.10 started
+2026/12/10 10:00:01.000001 [Warning] core: something odd
+2026/12/10 10:00:02.000001 from 1.2.3.4:5 accepted tcp:example.com:443 [vless-in >> direct]
+2026/12/10 10:00:03.000001 [Error] app/proxyman/inbound: connection ends > EOF
+panic: runtime error: invalid memory address
+LOG
+it "s6 node: layout points at /var/log/xray/current"
+assert_eq "$(detect_xray_log_layout)" "s6 /var/log/xray/current"
+out=$(xray_log_out 2>&1)
+it "s6 node: xray-log-out follows the combined log"
+assert_contains "$(cat "$DLOG")" "tail -n 100 -f /var/log/xray/current"
+it "s6 node: xray-log-out never reads the old supervisor path"
+assert_not_contains "$(cat "$DLOG")" "supervisor"
+out=$(xray_log_err 2>&1)
+it "s6 node: xray-log-err shows warnings"
+assert_contains "$out" "[Warning] core: something odd"
+it "s6 node: xray-log-err shows errors"
+assert_contains "$out" "[Error] app/proxyman/inbound"
+it "s6 node: xray-log-err shows Go panics"
+assert_contains "$out" "panic: runtime error"
+it "s6 node: xray-log-err hides info and access lines"
+assert_not_contains "$out" "accepted tcp"
+it "s6 node: xray-log-err keeps following new error lines (CR from the pty stripped)"
+assert_contains "$out" "NEW [Error] after follow"
+assert_not_contains "$out" $'\r'
+
+printf '2026/12/10 [Info] all good\n' > "$CROOT/var/log/xray/current"
+it "s6 node: no warnings/errors -> says so"
+assert_contains "$(xray_log_err 2>&1)" "No warnings or errors"
+
+rm -rf "$CROOT"; mkdir -p "$CROOT/var/log/xray"
+it "s6 node before Xray's first line: friendly message, no failure"
+assert_contains "$(xray_log_out 2>&1; echo "rc=$?")" "rc=0"
+
+rm -rf "$CROOT"; mkdir -p "$CROOT/var/log/supervisor"; : > "$DLOG"
+printf 'out line\n' > "$CROOT/var/log/supervisor/xray.out.log"
+printf 'err line\n' > "$CROOT/var/log/supervisor/xray.err.log"
+it "supervisord node (< 2.8.0): out log still used"
+xray_log_out >/dev/null 2>&1
+assert_contains "$(cat "$DLOG")" "tail -n 100 -f /var/log/supervisor/xray.out.log"
+it "supervisord node: err log still used"
+assert_contains "$(xray_log_err 2>&1)" "err line"
 
 finish_suite

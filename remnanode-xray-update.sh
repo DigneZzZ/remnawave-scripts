@@ -433,6 +433,12 @@ stage_and_swap_xray() {
 
     if curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$zip.dgst" "$url.dgst" 2>/dev/null; then
         expected=$(sed -n 's/^SHA2-256=[[:space:]]*\([0-9A-Fa-f]\{64\}\).*/\1/p' "$zip.dgst" | head -n1 | tr 'A-F' 'a-f')
+        # The .dgst exists but has no usable SHA2-256 line: fail closed rather
+        # than silently skipping verification. (A missing .dgst — 404 — only warns.)
+        if [ -z "$expected" ]; then
+            colorized_echo red "❌ $zip_name.dgst was downloaded but contains no SHA2-256 checksum; not installing."
+            return 1
+        fi
     fi
     if [ -n "$expected" ]; then
         actual=$(file_sha256 "$zip" | tr 'A-F' 'a-f')
@@ -464,7 +470,15 @@ stage_and_swap_xray() {
     mkdir -p "$DATA_DIR" || return 1
     if [ -f "$XRAY_FILE" ]; then
         had_previous=true
-        cp -p "$XRAY_FILE" "$XRAY_FILE.bak" || return 1
+        # Reinstalling the same version must not overwrite the last known-good
+        # different build in xray.bak with an identical copy.
+        local current_version=""
+        current_version=$("$XRAY_FILE" version 2>/dev/null | head -n1 | awk '{print $2}') || current_version=""
+        if [ -f "$XRAY_FILE.bak" ] && [ -n "$new_version" ] && [ "$current_version" = "$new_version" ]; then
+            colorized_echo gray "   Same version already installed; keeping the existing $XRAY_FILE.bak"
+        else
+            cp -p "$XRAY_FILE" "$XRAY_FILE.bak" || return 1
+        fi
     else
         rm -f "$XRAY_FILE.bak"
     fi
@@ -504,10 +518,14 @@ install_xray_release() {
     local version="$1" work rc=0
     XRAY_INSTALLED_VERSION=""
     work=$(mktemp -d "${TMPDIR:-/tmp}/remnanode-xray.XXXXXX") || return 1
+    # Keep whatever INT/TERM traps the caller had and put them back afterwards.
+    local saved_traps
+    saved_traps=$(trap -p INT TERM)
     # shellcheck disable=SC2064  # expand $work now: it is local to this call
     trap "rm -rf '$work'; exit 130" INT TERM
     stage_and_swap_xray "$version" "$work" || rc=$?
     trap - INT TERM
+    [ -n "$saved_traps" ] && eval "$saved_traps"
     rm -rf "$work"
     return "$rc"
 }
