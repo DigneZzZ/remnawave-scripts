@@ -158,4 +158,25 @@ after_inode=$(ls -i "$CADDY_DIR/Caddyfile" | awk '{print $1}')
 if [ "$before_inode" = "$after_inode" ] && cmp -s "$b" "$CADDY_DIR/Caddyfile"; then pass; else fail "inode changed or content not restored"; fi
 teardown_sandbox
 
+# ---------------------------------------------------------------------------
+# Interactive replace (ASSUME_YES unset, "y" piped in) must leave the backup in
+# MF_LAST_BACKUP for the caller's rollback path.
+setup_sandbox
+printf 'hand written\n' > "$CADDY_DIR/Caddyfile"
+mf_is_interactive() { [ "${ASSUME_YES:-false}" != "true" ]; }   # stdin is a pipe here
+unset ASSUME_YES
+printf 'y\n' > "$SANDBOX/answer"
+mf_write_guarded "$CADDY_DIR/Caddyfile" "Caddyfile" fake_generator "new body" < "$SANDBOX/answer" > "$SANDBOX/out" 2>&1
+rc=$?
+it "answering y replaces a user-owned file"
+assert_rc "$rc" 0
+it "MF_LAST_BACKUP is set in the caller's shell after an interactive replace"
+assert_file_exists "${MF_LAST_BACKUP:-/nonexistent}"
+it "the backup holds the admin's previous content"
+assert_eq "$(cat "${MF_LAST_BACKUP:-/nonexistent}" 2>/dev/null)" "hand written"
+it "the printed backup path is the one in MF_LAST_BACKUP"
+assert_contains "$(cat "$SANDBOX/out")" "Backup: $MF_LAST_BACKUP"
+ASSUME_YES="true"
+teardown_sandbox
+
 finish_suite

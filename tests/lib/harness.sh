@@ -79,6 +79,30 @@ case "$1 $2" in
         exit 0
         ;;
 esac
+if [ "$1" = "run" ]; then
+    case "$*" in
+        *" validate "*)
+            if [ "${STUB_VALIDATE_EXIT:-0}" != "0" ]; then
+                echo "Error: adapting config using caddyfile: unrecognized directive: bogus_directive" >&2
+                exit "$STUB_VALIDATE_EXIT"
+            fi
+            echo "Valid configuration"
+            exit 0
+            ;;
+    esac
+fi
+if [ "$1" = "inspect" ]; then
+    # STUB_INSPECT_SEQ: one answer per call ("true false 0|true false 1"), so a
+    # restart between two looks can be simulated; the last one repeats.
+    n=$(cat "$SANDBOX/.inspect-calls" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > "$SANDBOX/.inspect-calls"
+    IFS='|' read -r -a answers <<< "${STUB_INSPECT_SEQ:-true false 0}"
+    idx=$((n - 1))
+    [ "$idx" -ge "${#answers[@]}" ] && idx=$((${#answers[@]} - 1))
+    echo "${answers[$idx]}"
+    exit 0
+fi
 if [ "$1" = "exec" ]; then
     case "$*" in
         *" caddy validate "*)

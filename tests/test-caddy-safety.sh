@@ -210,4 +210,81 @@ it "PANEL_HOST is still appended to .env (that part is additive and safe)"
 assert_contains "$(cat "$CADDY_DIR/.env")" "PANEL_HOST="
 teardown_sandbox
 
+# ---------------------------------------------------------------------------
+# Interactive "y" on "Replace Caddyfile…?" (ASSUME_YES unset, answer piped in):
+# the backup taken there must reach caddy_rollback, or a bad config stays live.
+setup_sandbox
+cp "$REPO_ROOT/tests/fixtures/user-caddy-env" "$CADDY_DIR/.env"
+cp "$REPO_ROOT/tests/fixtures/user-caddyfile" "$CADDY_DIR/Caddyfile"
+cp "$CADDY_DIR/Caddyfile" "$SANDBOX/pristine"
+eval "orig_$(declare -f mf_is_interactive)"
+mf_is_interactive() { [ "${ASSUME_YES:-false}" != "true" ]; }   # stdin is a pipe here
+unset ASSUME_YES
+STUB_VALIDATE_EXIT=1
+out=$(printf 'y\n' | caddy_write_config "simple" "panel.example.com" "sub.example.com" "sub" 2>&1); rc=$?
+it "answering y replaces the admin's file and then validation fails"
+assert_rc "$rc" 1
+it "the rollback finds the backup taken at the y prompt"
+assert_not_contains "$out" "No backup to roll back to"
+it "the admin's Caddyfile is back in place after the failed validation"
+assert_files_identical "$CADDY_DIR/Caddyfile" "$SANDBOX/pristine"
+it "the rollback names the backup it restored"
+assert_contains "$out" "Rolled back to $CADDY_DIR/Caddyfile.backup."
+STUB_VALIDATE_EXIT=0
+ASSUME_YES="true"
+eval "$(declare -f orig_mf_is_interactive | sed '1s/orig_//')"
+teardown_sandbox
+
+# ---------------------------------------------------------------------------
+# Installer path: write only, validate in a one-off container, then require
+# the new container to stay up (a restart loop used to count as "running").
+setup_sandbox
+cp "$REPO_ROOT/tests/fixtures/user-caddy-env" "$CADDY_DIR/.env"
+it "CADDY_DEFER_RELOAD writes the Caddyfile without touching the running Caddy"
+CADDY_DEFER_RELOAD=true caddy_write_config "simple" "panel.example.com" "sub.example.com" "sub" >/dev/null 2>&1
+assert_rc "$?" 0
+it "nothing was validated or reloaded inside the old container"
+assert_not_contains "$(cat "$DOCKER_LOG")" "exec caddy-remnawave"
+it "the deferred file is on disk"
+assert_file_exists "$CADDY_DIR/Caddyfile"
+
+it "offline validation runs the target image with the Caddy .env and the Caddyfile"
+: > "$DOCKER_LOG"
+caddy_validate_offline "caddy:2.10" "$CADDY_DIR" >/dev/null 2>&1
+assert_rc "$?" 0
+it "and passes the .env and the Caddyfile mount to that container"
+assert_contains "$(cat "$DOCKER_LOG")" "run --rm --env-file $CADDY_DIR/.env -v $CADDY_DIR/Caddyfile:/etc/caddy/Caddyfile:ro --entrypoint caddy caddy:2.10 validate"
+it "a config the image rejects fails offline validation"
+STUB_VALIDATE_EXIT=1
+caddy_validate_offline "caddy:2.10" "$CADDY_DIR" >/dev/null 2>&1
+assert_rc "$?" 1
+STUB_VALIDATE_EXIT=0
+
+it "a container that stays up with the same restart count is stable"
+rm -f "$SANDBOX/.inspect-calls"
+STUB_INSPECT_SEQ="true false 0|true false 0" caddy_container_stable 0; assert_success "$?"
+it "a restart between the two looks is not stable"
+rm -f "$SANDBOX/.inspect-calls"
+STUB_INSPECT_SEQ="true false 2|true false 3" caddy_container_stable 0; assert_rc "$?" 1
+it "a container caught restarting is not stable"
+rm -f "$SANDBOX/.inspect-calls"
+STUB_INSPECT_SEQ="true true 4|true true 4" caddy_container_stable 0; assert_rc "$?" 1
+it "a stopped container is not stable"
+rm -f "$SANDBOX/.inspect-calls"
+STUB_INSPECT_SEQ="false false 0|false false 0" caddy_container_stable 0; assert_rc "$?" 1
+
+it "a snapshot puts the previous Caddyfile, .env and checksums back in place"
+cp "$CADDY_DIR/Caddyfile" "$SANDBOX/before"
+inode_before=$(ls -i "$CADDY_DIR/Caddyfile" | awk '{print $1}')
+caddy_snapshot_files "$SANDBOX/snap" "$CADDY_DIR/Caddyfile" "$CADDY_DIR/.env"
+printf 'broken\n' > "$CADDY_DIR/Caddyfile"
+rm -f "$CADDY_DIR/.caddyfile.sha256"
+caddy_restore_snapshot "$SANDBOX/snap" "$CADDY_DIR/Caddyfile" "$CADDY_DIR/.env"
+assert_files_identical "$CADDY_DIR/Caddyfile" "$SANDBOX/before"
+it "the restored Caddyfile is ours again (sidecar restored)"
+mf_is_ours "$CADDY_DIR/Caddyfile"; assert_success "$?"
+it "the restore writes in place (bind-mounted file keeps its inode)"
+assert_eq "$(ls -i "$CADDY_DIR/Caddyfile" | awk '{print $1}')" "$inode_before"
+teardown_sandbox
+
 finish_suite

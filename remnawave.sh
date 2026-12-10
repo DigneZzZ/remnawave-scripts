@@ -50,8 +50,14 @@ while [[ $# -gt 0 ]]; do
     key="$1"  
     case $key in  
         --name)  
-            if [[ "$COMMAND" == "install" || "$COMMAND" == "install-script" ]]; then  
-                APP_NAME="$2"  
+            if [[ "$COMMAND" == "install" || "$COMMAND" == "install-script" ]]; then
+                # Checked before anything is written: docker compose -p rejects
+                # uppercase letters and dots, which used to fail half-way through.
+                if [[ ! "$2" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+                    echo "Error: --name must start with a lowercase letter or digit and contain only a-z, 0-9, '-' and '_' (got: '$2')."
+                    exit 1
+                fi
+                APP_NAME="$2"
                 shift # past argument  
             else  
                 echo "Error: --name parameter is only allowed with 'install' or 'install-script' commands."  
@@ -1057,7 +1063,9 @@ ${be_sub_indent}- valkey-socket:/var/run/valkey" "$COMPOSE_FILE"
 
     # Replace old volume definition with valkey-socket
     sed -i "s|${app_prefix}-redis-data:|valkey-socket:|g" "$COMPOSE_FILE"
-    sed -i "s|name: ${app_prefix}-redis-data|name: valkey-socket|g" "$COMPOSE_FILE"
+    # The old volume is replaced by a new one here anyway, so give it a
+    # per-instance name: a fixed "valkey-socket" was shared by every panel.
+    sed -i "s|name: ${app_prefix}-redis-data|name: ${app_prefix}-valkey-socket|g" "$COMPOSE_FILE"
 
     echo -e "\033[1;32m🎉 docker-compose.yml migration completed!\033[0m"
     echo -e "\033[38;5;250m   ⚠️  Old Redis data volume can be removed after verifying everything works:\033[0m"
@@ -1380,7 +1388,10 @@ mf_write_guarded() {
         read -p "Replace $label with the generated template? (y/N): " -r answer
         if [[ $answer =~ ^[Yy]$ ]]; then
             local backup
-            backup=$(mf_backup "$target")
+            # Not $(mf_backup …): a subshell would drop MF_LAST_BACKUP and leave
+            # caddy_rollback with nothing to roll back to.
+            mf_backup "$target" >/dev/null
+            backup="$MF_LAST_BACKUP"
             cat "$candidate" > "$target"
             rm -f "$candidate"
             MF_LAST_CANDIDATE=""
@@ -1419,7 +1430,10 @@ mf_guard_before_write() {
         read -p "Overwrite $label anyway? (y/N): " -r answer
         if [[ $answer =~ ^[Yy]$ ]]; then
             local backup
-            backup=$(mf_backup "$target")
+            # Not $(mf_backup …): a subshell would drop MF_LAST_BACKUP and leave
+            # caddy_rollback with nothing to roll back to.
+            mf_backup "$target" >/dev/null
+            backup="$MF_LAST_BACKUP"
             echo -e "\033[38;5;244m   Backup: $backup\033[0m"
             echo -e "\033[38;5;244m   Undo:   $(mf_restore_hint "$backup" "$target")\033[0m"
             return 0
@@ -8924,7 +8938,8 @@ check_firewall_ports() {
     # Check UFW
     if command -v ufw >/dev/null 2>&1; then
         local ufw_status=$(ufw status 2>/dev/null | head -1)
-        if [[ "$ufw_status" == *"active"* ]]; then
+        # Anchored: "Status: inactive" contains "active" too.
+        if [[ "$ufw_status" =~ ^Status:\ active ]]; then
             local port80_open=$(ufw status 2>/dev/null | grep -E "^80[/ ]" || true)
             local port443_open=$(ufw status 2>/dev/null | grep -E "^443[/ ]" || true)
             local http_open=$(ufw status 2>/dev/null | grep -E "^HTTP|^Nginx|^Apache|^WWW" || true)
@@ -8984,6 +8999,68 @@ check_firewall_ports() {
 
 # Install Caddy reverse proxy for Remnawave
 # Parameters: panel_domain, sub_domain, panel_port, sub_port, sub_prefix, secure_mode
+# Shared tail of both Caddy installers: validate the files just written with
+# the image that will run them (the old Caddy keeps serving meanwhile), replace
+# the container, and make sure the new one stays up. On any failure the files
+# from <snapshot> are put back and a previously running Caddy is restarted.
+#   caddy_install_validate_and_start <snapshot> <was_running:true|false> <fallback image>
+caddy_install_validate_and_start() {
+    local snap="$1" was_running="$2" fallback_image="$3"
+    local files=("$CADDY_DIR/Caddyfile" "$CADDY_DIR/.env" "$CADDY_DIR/docker-compose.yml")
+    local run_image validate_output
+
+    run_image=$(grep -E "^[[:space:]]*image:" "$CADDY_DIR/docker-compose.yml" 2>/dev/null | head -1 | sed 's/.*image:[[:space:]]*//' | tr -d "'\"")
+    [ -z "$run_image" ] && run_image="$fallback_image"
+    colorized_echo blue "🔎 Validating the Caddyfile with $run_image..."
+    if ! validate_output=$(caddy_validate_offline "$run_image" "$CADDY_DIR"); then
+        colorized_echo red "❌ caddy validate rejected the configuration — nothing was changed"
+        echo "$validate_output" | tail -n 10 | sed 's/^/   /'
+        caddy_restore_snapshot "$snap" "${files[@]}"
+        rm -rf "$snap"
+        [ "$was_running" = true ] && colorized_echo yellow "   The previous Caddy is still running with its old configuration."
+        return 1
+    fi
+    colorized_echo green "✅ Caddyfile is valid"
+
+    # Start Caddy
+    colorized_echo blue "🚀 Starting Caddy..."
+    cd "$CADDY_DIR" || return 1
+    if [ "$was_running" = true ]; then
+        docker compose down 2>/dev/null || true
+    fi
+
+    local started=true
+    if docker compose up -d 2>&1; then
+        # Wait for Caddy to start, then make sure it stays up
+        sleep 3
+        caddy_container_stable 5 || started=false
+    else
+        started=false
+    fi
+
+    if [ "$started" = true ]; then
+        colorized_echo green "✅ Caddy is running"
+        rm -rf "$snap"
+        return 0
+    fi
+
+    colorized_echo red "❌ Caddy container is not running (or keeps restarting)"
+    docker logs --tail 15 caddy-remnawave 2>&1 | sed 's/^/   /'
+    if [ "$was_running" = true ]; then
+        colorized_echo yellow "↩️  Restoring the previous Caddy configuration..."
+        docker compose down 2>/dev/null || true
+        caddy_restore_snapshot "$snap" "${files[@]}"
+        if docker compose up -d >/dev/null 2>&1 && caddy_container_stable 5; then
+            colorized_echo green "✅ The previous Caddy configuration is running again"
+        else
+            colorized_echo red "❌ The previous configuration did not come back either"
+        fi
+    fi
+    rm -rf "$snap"
+    colorized_echo yellow "Check logs with: docker logs caddy-remnawave"
+    return 1
+}
+
 install_caddy_reverse_proxy() {
     local panel_domain="$1"
     local sub_domain="$2"
@@ -9140,14 +9217,19 @@ install_caddy_reverse_proxy() {
             colorized_echo gray "Caddy installation cancelled."
             return 1
         fi
-        # Stop existing Caddy
-        cd "$CADDY_DIR"
-        docker compose down 2>/dev/null || true
+        # The running Caddy keeps serving until the new config has validated.
     fi
     
     # Create directory
     mkdir -p "$CADDY_DIR"
     mkdir -p "$CADDY_DIR/logs"
+
+    # Everything below can be put back if the new config does not validate or
+    # the new container does not stay up.
+    local caddy_snap caddy_was_running=false
+    caddy_is_running && caddy_was_running=true
+    caddy_snap=$(mktemp -d)
+    caddy_snapshot_files "$caddy_snap" "$CADDY_DIR/Caddyfile" "$CADDY_DIR/.env" "$CADDY_DIR/docker-compose.yml"
     
     colorized_echo blue "📁 Creating configuration in $CADDY_DIR"
     echo
@@ -9163,7 +9245,8 @@ install_caddy_reverse_proxy() {
     local caddy_env_backup=""
     if [ -f "$CADDY_DIR/.env" ]; then
         caddy_env_backup="$CADDY_DIR/.env.backup.$(date +%Y%m%d_%H%M%S)"
-        cp "$CADDY_DIR/.env" "$caddy_env_backup"
+        (umask 077; cp "$CADDY_DIR/.env" "$caddy_env_backup")
+        chmod 600 "$caddy_env_backup" 2>/dev/null
     fi
 
     # Never clobber a .env the admin maintains: it carries the domains that
@@ -9174,8 +9257,10 @@ install_caddy_reverse_proxy() {
         colorized_echo yellow "   Keeping the existing $CADDY_DIR/.env — new values are NOT applied"
     fi
 
-    # Create .env file
+    # Create .env file (owner-only: secure mode keeps the admin secret here)
     if [ "$write_caddy_env" = "true" ]; then
+        (umask 077; : > "$CADDY_DIR/.env")
+        chmod 600 "$CADDY_DIR/.env" 2>/dev/null
         cat > "$CADDY_DIR/.env" << EOF
 # Caddy Reverse Proxy for Remnawave
 # Generated on $(date)
@@ -9286,10 +9371,14 @@ EOF
     # install, left untouched when the file on disk is the admin's.
     local caddyfile_mode="simple"
     [ "$secure_mode" = "true" ] && caddyfile_mode="secure"
-    caddy_write_config "$caddyfile_mode" "$panel_domain" "$sub_domain" "$sub_prefix"
+    # Write only: validation and the restart happen below, with the image and
+    # .env the new container will actually use.
+    CADDY_DEFER_RELOAD=true caddy_write_config "$caddyfile_mode" "$panel_domain" "$sub_domain" "$sub_prefix"
     local caddyfile_rc=$?
     if [ "$caddyfile_rc" = "1" ]; then
         colorized_echo red "❌ Caddyfile was not applied"
+        caddy_restore_snapshot "$caddy_snap" "$CADDY_DIR/Caddyfile" "$CADDY_DIR/.env" "$CADDY_DIR/docker-compose.yml"
+        rm -rf "$caddy_snap"
         return 1
     fi
     
@@ -9304,28 +9393,7 @@ EOF
         docker network create "${APP_NAME}-network" 2>/dev/null || true
     fi
     
-    # Start Caddy
-    colorized_echo blue "🚀 Starting Caddy..."
-    cd "$CADDY_DIR"
-    
-    if docker compose up -d 2>&1; then
-        colorized_echo green "✅ Caddy started successfully!"
-    else
-        colorized_echo red "❌ Failed to start Caddy"
-        return 1
-    fi
-    
-    # Wait for Caddy to start
-    sleep 3
-    
-    # Check if running
-    if docker ps --format '{{.Names}}' | grep -q "caddy-remnawave"; then
-        colorized_echo green "✅ Caddy is running"
-    else
-        colorized_echo red "❌ Caddy container is not running"
-        colorized_echo yellow "Check logs with: docker logs caddy-remnawave"
-        return 1
-    fi
+    caddy_install_validate_and_start "$caddy_snap" "$caddy_was_running" "$caddy_image" || return 1
     
     echo
     colorized_echo green "==================================================="
@@ -9892,6 +9960,64 @@ caddy_reload_running() {
         --config "$CADDY_CONFIG_IN_CONTAINER" --force 2>&1
 }
 
+# Validates <dir>/Caddyfile in a throw-away container of the image that will
+# serve it, with the same .env. Works before the old Caddy is stopped, before
+# the first start, and when the image changes (simple <-> secure build).
+caddy_validate_offline() {
+    local image="$1" dir="${2:-$CADDY_DIR}"
+    local env_args=()
+    [ -f "$dir/.env" ] && env_args=(--env-file "$dir/.env")
+    docker run --rm "${env_args[@]}" \
+        -v "$dir/Caddyfile:${CADDY_CONFIG_IN_CONTAINER}:ro" \
+        --entrypoint caddy "$image" \
+        validate --config "$CADDY_CONFIG_IN_CONTAINER" --adapter caddyfile 2>&1
+}
+
+# Running, not restarting, and RestartCount unchanged over $1 seconds.
+# `docker ps | grep` used to count a restart-looping container as running.
+caddy_container_stable() {
+    local settle="${1:-5}" container="${2:-$CADDY_CONTAINER}" first second
+    local fmt='{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}'
+    first=$(docker inspect -f "$fmt" "$container" 2>/dev/null)
+    sleep "$settle"
+    second=$(docker inspect -f "$fmt" "$container" 2>/dev/null)
+    [ -n "$first" ] && [ "$first" = "$second" ] || return 1
+    case "$second" in
+        "true false "*) return 0 ;;
+    esac
+    return 1
+}
+
+# Copies a set of files (and their checksum sidecars) aside so an install can
+# put them back exactly. Restoring writes in place: the Caddyfile is a bind mount.
+caddy_snapshot_files() {
+    local snap="$1" f
+    shift
+    mkdir -p "$snap" || return 1
+    for f in "$@"; do
+        [ -f "$f" ] && cp -p "$f" "$snap/$(basename "$f")"
+        [ -f "$(mf_sidecar "$f")" ] && cp -p "$(mf_sidecar "$f")" "$snap/$(basename "$(mf_sidecar "$f")")"
+    done
+    return 0
+}
+
+caddy_restore_snapshot() {
+    local snap="$1" f side
+    shift
+    for f in "$@"; do
+        side=$(mf_sidecar "$f")
+        if [ -f "$snap/$(basename "$f")" ]; then
+            cat "$snap/$(basename "$f")" > "$f"
+        fi
+        if [ -f "$snap/$(basename "$side")" ]; then
+            cp -p "$snap/$(basename "$side")" "$side"
+        elif [ -f "$snap/$(basename "$f")" ]; then
+            rm -f "$side"
+        fi
+    done
+    return 0
+}
+
 # Every hostname the proxy is supposed to answer for: all *DOMAIN* variables
 # from the Caddy .env (PANEL_DOMAIN, PANEL_DOMAIN2, SUB_DOMAIN,
 # SUB_DOMAIN_FAILBACK, SUB_DOMAIN1..4, REMNAWAVE_PANEL_DOMAIN, plus anything an
@@ -9993,7 +10119,14 @@ caddy_write_config() {
     local target="$CADDY_DIR/Caddyfile"
     local healthy_before="" rc validate_output reload_output
 
-    if caddy_is_running && [ -f "$target" ]; then
+    # CADDY_DEFER_RELOAD=true: only write; the caller validates the file in a
+    # one-off container and (re)starts Caddy itself (installer, image change).
+    local live=false
+    if [ "${CADDY_DEFER_RELOAD:-false}" != "true" ] && caddy_is_running; then
+        live=true
+    fi
+
+    if [ "$live" = true ] && [ -f "$target" ]; then
         healthy_before=$(caddy_health_snapshot)
     fi
 
@@ -10023,8 +10156,10 @@ caddy_write_config() {
         echo -e "\033[38;5;244m   Undo:   $(mf_restore_hint "$MF_LAST_BACKUP" "$target" "$(caddy_reload_cmdline)")\033[0m"
     fi
 
-    if ! caddy_is_running; then
-        echo -e "\033[38;5;244m   Caddy is not running; the new config applies on next start\033[0m"
+    if [ "$live" != true ]; then
+        if [ "${CADDY_DEFER_RELOAD:-false}" != "true" ]; then
+            echo -e "\033[38;5;244m   Caddy is not running; the new config applies on next start\033[0m"
+        fi
         return 0
     fi
 
@@ -10291,8 +10426,8 @@ offer_caddy_installation() {
                 colorized_echo cyan "==================================================="
                 colorized_echo cyan "🌐 Manual Reverse Proxy Setup"
                 colorized_echo cyan "==================================================="
-                colorized_echo yellow "Fix DNS configuration, then install Caddy manually:"
-                echo "   cd /opt/caddy-remnawave && docker compose up -d"
+                colorized_echo yellow "Fix DNS configuration, then install Caddy with:"
+                echo "   sudo $APP_NAME caddy install"
                 echo
                 colorized_echo blue "📖 Documentation:"
                 echo -e "   \033[1;37mhttps://docs.rw/docs/install/reverse-proxies/\033[0m"
@@ -10637,17 +10772,35 @@ caddy_reset_user_command() {
     local caddy_admin_email="${caddy_admin_user}@${panel_domain}"
     local caddy_admin_password=$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16)
     
-    # Step 1: Delete users.json inside container (if container is running)
-    colorized_echo blue "🗑️  Removing old users.json..."
-    if docker ps --format '{{.Names}}' | grep -q "^caddy-remnawave$"; then
-        docker exec caddy-remnawave rm -f /data/.local/caddy/users.json 2>/dev/null || true
+    # The user database lives in the /data volume. Find it whether or not the
+    # container is running: users.json used to be removed only from a running
+    # container, while .env and the credentials file were rewritten regardless,
+    # locking the admin out.
+    local data_volume caddy_run_image
+    data_volume=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' caddy-remnawave 2>/dev/null)
+    if [ -z "$data_volume" ]; then
+        data_volume=$(awk '/^volumes:/{v=1} v && /name:/{print $2; exit}' "$CADDY_DIR/docker-compose.yml" 2>/dev/null | tr -d "'\"")
     fi
-    
-    # Step 2: Stop container
+    [ -z "$data_volume" ] && data_volume="caddy-ssl-data"
+    caddy_run_image=$(grep -E "^[[:space:]]*image:" "$CADDY_DIR/docker-compose.yml" 2>/dev/null | head -1 | sed 's/.*image:[[:space:]]*//' | tr -d "'\"")
+    [ -z "$caddy_run_image" ] && caddy_run_image="caddy:${CADDY_VERSION}"
+
+    # Step 1: Stop container
     colorized_echo blue "⏹️  Stopping Caddy..."
-    cd "$CADDY_DIR"
+    cd "$CADDY_DIR" || return 1
     docker compose down >/dev/null 2>&1
-    
+
+    # Step 2: Delete users.json from the volume with a one-off container
+    colorized_echo blue "🗑️  Removing old users.json..."
+    if docker volume inspect "$data_volume" >/dev/null 2>&1; then
+        if ! docker run --rm -v "${data_volume}:/data" --entrypoint sh "$caddy_run_image" \
+                -c 'rm -f /data/.local/caddy/users.json && [ ! -e /data/.local/caddy/users.json ]' >/dev/null 2>&1; then
+            colorized_echo red "❌ Could not remove users.json from volume '$data_volume' — credentials NOT changed"
+            docker compose up -d >/dev/null 2>&1
+            return 1
+        fi
+    fi
+
     # Step 3: Update AUTHP_ADMIN_SECRET in .env (without $ symbols!)
     colorized_echo blue "📝 Updating credentials in .env..."
     if grep -q "^AUTHP_ADMIN_SECRET=" "$CADDY_DIR/.env" 2>/dev/null; then
@@ -10661,11 +10814,18 @@ caddy_reset_user_command() {
         echo "AUTHP_ADMIN_SECRET=$caddy_admin_password" >> "$CADDY_DIR/.env"
     fi
     
+    chmod 600 "$CADDY_DIR/.env" 2>/dev/null
+
     # Step 4: Start container - Caddy will create new users.json from ENV
     colorized_echo blue "▶️  Starting Caddy..."
     docker compose up -d >/dev/null 2>&1
     sleep 3
-    
+    if ! caddy_container_stable 3; then
+        colorized_echo red "❌ Caddy did not start — check: docker logs caddy-remnawave"
+        colorized_echo yellow "   The new password is AUTHP_ADMIN_SECRET in $CADDY_DIR/.env; it is created on Caddy's first successful start."
+        return 1
+    fi
+
     colorized_echo green "✅ Admin user reset successfully!"
     
     # Save credentials to file
@@ -11629,6 +11789,24 @@ install_remnawave() {
     # Generate random webhook secret (exactly 64 chars, a-zA-Z0-9)
     WEBHOOK_SECRET_HEADER=$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 64)
 
+    # Reinstall over a kept database: new secrets would invalidate every API
+    # token and break webhook receivers, so carry the old ones over. A v2 .env
+    # has JWT_AUTH_SECRET, whose value becomes APP_SECRET (see migrate_env_v3).
+    if [ -f "$ENV_FILE" ] && docker volume inspect "${APP_NAME}-db-data" >/dev/null 2>&1; then
+        local old_secret old_webhook
+        old_secret=$(grep -E "^APP_SECRET=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d "\"'")
+        [ -z "$old_secret" ] && old_secret=$(grep -E "^JWT_AUTH_SECRET=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d "\"'")
+        old_webhook=$(grep -E "^WEBHOOK_SECRET_HEADER=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d "\"'")
+        if [ -n "$old_secret" ]; then
+            APP_SECRET="$old_secret"
+            colorized_echo blue "🔑 Keeping APP_SECRET from the existing .env (database is kept)"
+        fi
+        if [ -n "$old_webhook" ]; then
+            WEBHOOK_SECRET_HEADER="$old_webhook"
+            colorized_echo blue "🔑 Keeping WEBHOOK_SECRET_HEADER from the existing .env"
+        fi
+    fi
+
     # Check for occupied ports
     get_occupied_ports
 
@@ -12015,6 +12193,7 @@ POSTGRES_PASSWORD=postgres
 POSTGRES_DB=postgres
 EOL
     mf_stamp "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null
     colorized_echo green "Environment file saved in $ENV_FILE"
     else
         colorized_echo yellow "   Keeping the existing $ENV_FILE"
@@ -12061,12 +12240,20 @@ TRUST_PROXY=1
 
 EOL
 mf_stamp "$SUB_ENV_FILE"
+chmod 600 "$SUB_ENV_FILE" 2>/dev/null
 colorized_echo green "Subscription environment saved in $SUB_ENV_FILE"
 else
     colorized_echo yellow "   Keeping the existing $SUB_ENV_FILE"
 fi
 
     colorized_echo blue "Generating docker-compose.yml file"
+    # The socket volume is per instance for new installs (a fixed name made two
+    # panels share one Valkey socket). A compose that already uses the old
+    # shared name keeps it, so regenerating never moves a running panel.
+    local valkey_volume_name="${APP_NAME}-valkey-socket"
+    if grep -qE "^[[:space:]]*name:[[:space:]]*['\"]?valkey-socket['\"]?[[:space:]]*$" "$COMPOSE_FILE" 2>/dev/null; then
+        valkey_volume_name="valkey-socket"
+    fi
     if mf_guard_before_write "$COMPOSE_FILE" "docker-compose.yml"; then
     cat > "$COMPOSE_FILE" <<EOL
 x-common: &common
@@ -12101,7 +12288,7 @@ services:
             - POSTGRES_DB=\${POSTGRES_DB}
             - TZ=UTC
         ports:
-            - '127.0.0.1:6767:5432'
+            - '127.0.0.1:${DB_PORT:-6767}:5432'
         volumes:
             - ${APP_NAME}-db-data:/var/lib/postgresql
         healthcheck:
@@ -12186,7 +12373,7 @@ volumes:
         external: false
         name: ${APP_NAME}-db-data
     valkey-socket:
-        name: valkey-socket
+        name: ${valkey_volume_name}
         driver: local
         external: false
 EOL
@@ -12223,8 +12410,16 @@ uninstall_remnawave_docker_images() {
     fi
 }
 
+# Volumes of THIS compose project only: the ones compose labelled with the
+# project name, plus the DB volume by its exact name. A substring match on
+# $APP_NAME used to take every other instance's volumes with it
+# ("remnawave" matches "remnawave2-db-data").
 uninstall_remnawave_volumes() {
-    volumes=$(docker volume ls | grep "${APP_NAME}" | awk '{print $2}')
+    local volumes
+    volumes=$( {
+        docker volume ls -q --filter "label=com.docker.compose.project=${APP_NAME}" 2>/dev/null
+        docker volume ls -q 2>/dev/null | grep -Fx "${APP_NAME}-db-data"
+    } | sort -u)
     if [ -n "$volumes" ]; then
         colorized_echo yellow "Removing Docker volumes of remnawave"
         for volume in $volumes; do
@@ -12848,18 +13043,21 @@ install_command() {
                 colorized_echo blue "Creating admin account and API token..."
                 
                 local admin_token=$(get_admin_token "$admin_username" "$admin_password")
-                
-                # Save credentials to file
                 local credentials_file="$APP_DIR/admin-credentials.txt"
-                cat > "$credentials_file" << EOF
+
+                # Only once the account exists: on a kept database registration
+                # fails (an admin already exists), and overwriting the file then
+                # would replace the last known login with one that never worked.
+                if [ -n "$admin_token" ]; then
+                    (umask 077; cat > "$credentials_file" << EOF
 ========================================
   REMNAWAVE ADMIN CREDENTIALS
 ========================================
   Created: $(date '+%Y-%m-%d %H:%M:%S')
-  
+
   Username: $admin_username
   Password: $admin_password
-  
+
   ⚠️  IMPORTANT: Keep this file secure!
   Delete after memorizing credentials.
 
@@ -12870,8 +13068,10 @@ install_command() {
 ----------------------------------------
 ========================================
 EOF
-                chmod 600 "$credentials_file"
-                
+                    )
+                    chmod 600 "$credentials_file"
+                fi
+
                 if [ -n "$admin_token" ]; then
                     colorized_echo green "✅ Admin account created successfully!"
                     colorized_echo green "✅ Credentials saved to: $credentials_file"
@@ -12913,7 +13113,8 @@ EOF
                     colorized_echo cyan "==================================================="
                 else
                     colorized_echo red "❌ Failed to create admin account!"
-                    colorized_echo yellow "You can register manually at: http://127.0.0.1:$APP_PORT"
+                    colorized_echo yellow "The database was kept, so an admin account probably exists already;"
+                    colorized_echo yellow "log in with your existing credentials (admin-credentials.txt was left as it was)."
                     colorized_echo yellow "Then configure API token: $APP_NAME subpage"
                 fi
             fi
@@ -13074,79 +13275,157 @@ uninstall_command() {
         fi
     fi
     
-    # Create safety backup before uninstall
-    local backup_timestamp=$(date +%Y%m%d_%H%M%S)
-    local backup_dir="$HOME/remnawave-backup-before-uninstall-$backup_timestamp"
-    
+    # Create safety backup before uninstall. Same layout as `backup`: one
+    # top-level directory holding the panel files, database.sql, caddy/ and
+    # backup-metadata.json, so `restore --file` accepts it.
+    local backup_timestamp
+    backup_timestamp=$(date +%Y%m%d_%H%M%S)
+    local backup_stage backup_name="${APP_NAME}_before_uninstall_${backup_timestamp}"
+    backup_stage=$(mktemp -d)
+    local backup_dir="$backup_stage/$backup_name"
+    local final_archive="$HOME/remnawave-backup-${APP_NAME}-before-uninstall-$backup_timestamp.tar.gz"
+    local db_dumped=false
+
     echo
     colorized_echo cyan "==================================================="
     colorized_echo cyan "💾 Creating safety backup before uninstall..."
     colorized_echo cyan "==================================================="
     echo
-    
-    mkdir -p "$backup_dir"
-    
-    # Backup main panel directory
+
+    (umask 077; mkdir -p "$backup_dir")
+
+    # Panel files (backups/ included: uninstall deletes $APP_DIR with them)
     if [ -d "$APP_DIR" ]; then
         colorized_echo blue "📦 Backing up panel directory: $APP_DIR"
-        cp -r "$APP_DIR" "$backup_dir/panel/" 2>/dev/null || true
-        colorized_echo green "   ✅ Panel directory backed up"
+        if cp -a "$APP_DIR/." "$backup_dir/" 2>/dev/null; then
+            colorized_echo green "   ✅ Panel directory backed up"
+        else
+            colorized_echo yellow "   ⚠️  Some panel files could not be copied"
+        fi
     fi
-    
-    # Backup Caddy directory if exists
+
+    # Caddy config, as the regular backup stores it (caddy/ + caddy-info.txt)
     if [ -d "$CADDY_DIR" ]; then
-        colorized_echo blue "📦 Backing up Caddy directory: $CADDY_DIR"
-        cp -r "$CADDY_DIR" "$backup_dir/caddy/" 2>/dev/null || true
-        colorized_echo green "   ✅ Caddy directory backed up"
+        colorized_echo blue "📦 Backing up Caddy configuration: $CADDY_DIR"
+        mkdir -p "$backup_dir/caddy"
+        local caddy_file
+        for caddy_file in "$CADDY_DIR"/*.yml "$CADDY_DIR"/*.yaml "$CADDY_DIR"/.env \
+                          "$CADDY_DIR"/Caddyfile "$CADDY_DIR"/caddy-credentials.txt; do
+            [ -f "$caddy_file" ] && cp -p "$caddy_file" "$backup_dir/caddy/" 2>/dev/null
+        done
+        local caddy_mode="simple"
+        grep -q "security" "$CADDY_DIR/Caddyfile" 2>/dev/null && caddy_mode="secure"
+        echo "caddy_mode=$caddy_mode" > "$backup_dir/caddy/caddy-info.txt"
+        colorized_echo green "   ✅ Caddy configuration backed up"
     fi
-    
-    # Export database if running
+
+    # Database dump. A stopped panel is the usual case before an uninstall, so
+    # start just the DB service for the dump instead of silently skipping it.
     detect_compose
-    if is_remnawave_up; then
-        colorized_echo blue "📦 Exporting database..."
-        local db_backup_file="$backup_dir/database.sql"
-        
-        # Get DB credentials from .env
-        local db_user=$(grep "^POSTGRES_USER=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 | tr -d '"' | tr -d "'")
-        local db_pass=$(grep "^POSTGRES_PASSWORD=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 | tr -d '"' | tr -d "'")
-        local db_name=$(grep "^POSTGRES_DB=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 | tr -d '"' | tr -d "'")
-        
-        if [ -n "$db_user" ] && [ -n "$db_pass" ] && [ -n "$db_name" ]; then
-            if docker exec -e PGPASSWORD="$db_pass" "${APP_NAME}-db" pg_dump -U "$db_user" -d "$db_name" > "$db_backup_file" 2>/dev/null; then
-                gzip "$db_backup_file" 2>/dev/null || true
-                colorized_echo green "   ✅ Database exported to database.sql.gz"
-            else
-                colorized_echo yellow "   ⚠️  Could not export database (container may not be ready)"
+    local db_container="${APP_NAME}-db"
+    local db_user db_pass db_name
+    db_user=$(grep "^POSTGRES_USER=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d '"' | tr -d "'")
+    db_pass=$(grep "^POSTGRES_PASSWORD=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d '"' | tr -d "'")
+    db_name=$(grep "^POSTGRES_DB=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d '"' | tr -d "'")
+    [ -z "$db_user" ] && db_user="postgres"
+    [ -z "$db_pass" ] && db_pass="postgres"
+    [ -z "$db_name" ] && db_name="postgres"
+
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$db_container"; then
+        local db_service
+        db_service=$($COMPOSE -f "$COMPOSE_FILE" -p "$APP_NAME" config --services 2>/dev/null | grep -E '(^|-)db$' | head -1)
+        if [ -n "$db_service" ]; then
+            colorized_echo blue "📦 Starting the database ($db_service) to dump it..."
+            if $COMPOSE -f "$COMPOSE_FILE" -p "$APP_NAME" up -d "$db_service" >/dev/null 2>&1; then
+                local waited=0
+                until docker exec "$db_container" pg_isready -U "$db_user" >/dev/null 2>&1; do
+                    [ "$waited" -ge 60 ] && break
+                    sleep 2
+                    waited=$((waited + 2))
+                done
             fi
         fi
     fi
-    
-    # Create final archive
+
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$db_container"; then
+        colorized_echo blue "📦 Exporting database..."
+        if (umask 077; docker exec -e PGPASSWORD="$db_pass" "$db_container" \
+                pg_dump -U "$db_user" -d "$db_name" --clean --if-exists > "$backup_dir/database.sql" 2>/dev/null) \
+                && [ -s "$backup_dir/database.sql" ]; then
+            db_dumped=true
+            colorized_echo green "   ✅ Database exported to database.sql"
+        else
+            rm -f "$backup_dir/database.sql"
+        fi
+    fi
+    if [ "$db_dumped" != true ]; then
+        colorized_echo red "   ❌ The database could NOT be exported — this backup has NO database"
+    fi
+
+    cat > "$backup_dir/backup-metadata.json" <<METADATA_EOF
+{
+    "backup_type": "full_system",
+    "database_backup_method": "sql_dump",
+    "app_name": "$APP_NAME",
+    "timestamp": "$backup_timestamp",
+    "date_created": "$(date -Iseconds 2>/dev/null || date)",
+    "script_version": "$SCRIPT_VERSION",
+    "panel_version": "unknown",
+    "database_included": $db_dumped,
+    "application_files_included": true,
+    "created_by": "uninstall"
+}
+METADATA_EOF
+
+    # Create final archive (owner-only: it holds .env and the whole database)
     colorized_echo blue "📦 Creating compressed archive..."
-    local final_archive="$HOME/remnawave-backup-$backup_timestamp.tar.gz"
-    tar -czf "$final_archive" -C "$backup_dir" . 2>/dev/null
-    rm -rf "$backup_dir"
-    
+    local archive_ok=false
+    if (umask 077; tar -czf "$final_archive" -C "$backup_stage" "$backup_name" 2>/dev/null); then
+        archive_ok=true
+        chmod 600 "$final_archive" 2>/dev/null
+    fi
+    rm -rf "$backup_stage"
+
     echo
-    colorized_echo green "==================================================="
-    colorized_echo green "✅ Safety backup created!"
-    colorized_echo green "==================================================="
-    colorized_echo white "📁 Location: $final_archive"
-    echo
-    colorized_echo yellow "💡 This backup can be used to restore later with:"
-    colorized_echo yellow "   $APP_NAME restore --file $final_archive"
+    if [ "$archive_ok" = true ] && [ "$db_dumped" = true ]; then
+        colorized_echo green "==================================================="
+        colorized_echo green "✅ Safety backup created (configuration + database)"
+        colorized_echo green "==================================================="
+    elif [ "$archive_ok" = true ]; then
+        colorized_echo yellow "==================================================="
+        colorized_echo yellow "⚠️  Safety backup created WITHOUT a database dump"
+        colorized_echo yellow "==================================================="
+        colorized_echo yellow "   Only configuration files are in it. Deleting the data volumes"
+        colorized_echo yellow "   below would lose the database for good."
+    else
+        colorized_echo red "==================================================="
+        colorized_echo red "❌ Could not create the safety backup archive"
+        colorized_echo red "==================================================="
+        final_archive=""
+        read -p "Continue the uninstall WITHOUT a backup? (y/N): " -r continue_no_backup
+        if [[ ! $continue_no_backup =~ ^[Yy]$ ]]; then
+            colorized_echo red "Aborted"
+            exit 1
+        fi
+    fi
+    if [ -n "$final_archive" ]; then
+        colorized_echo white "📁 Location: $final_archive"
+        echo
+        colorized_echo yellow "💡 Restore it later (this CLI is removed by the uninstall):"
+        colorized_echo yellow "   sudo bash <(curl -Ls https://github.com/DigneZzZ/remnawave-scripts/raw/main/remnawave.sh) @ restore --file $final_archive"
+    fi
     echo
 
+    # Unconditionally: stopped containers (or the DB started for the dump)
+    # would otherwise keep the volumes "in use".
     detect_compose
-    if is_remnawave_up; then
-        down_remnawave
-    fi
-    
+    down_remnawave
+
     # Also stop and remove Caddy if installed
     if is_caddy_installed; then
         colorized_echo blue "Stopping Caddy..."
         cd "$CADDY_DIR" && docker compose down 2>/dev/null || true
-        
+
         if [ "$remove_caddy" = true ]; then
             colorized_echo yellow "Removing Caddy directory: $CADDY_DIR"
             rm -rf "$CADDY_DIR"
@@ -13155,26 +13434,39 @@ uninstall_command() {
             colorized_echo gray "Caddy preserved at: $CADDY_DIR"
         fi
     fi
-    
-    uninstall_remnawave_script
+
     uninstall_remnawave
     uninstall_remnawave_docker_images
 
-    read -p "Do you want to remove Remnawave data volumes too? This will DELETE ALL DATABASE DATA! (y/n) "
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
+    local remove_volumes=false
+    if [ "$db_dumped" = true ]; then
+        read -p "Do you want to remove Remnawave data volumes too? This will DELETE ALL DATABASE DATA! (y/n) "
+        [[ $REPLY =~ ^[Yy]$ ]] && remove_volumes=true
+    else
+        colorized_echo red "⚠️  There is NO database dump of this panel. Removing the data volumes deletes it permanently."
+        read -p "Type DELETE to remove the data volumes anyway (anything else keeps them): " -r
+        [ "$REPLY" = "DELETE" ] && remove_volumes=true
+    fi
+    if [ "$remove_volumes" = true ]; then
         uninstall_remnawave_volumes
-        
-        # Also remove Caddy volumes
-        local caddy_volumes=$(docker volume ls -q | grep -E "caddy" || true)
-        if [ -n "$caddy_volumes" ]; then
-            colorized_echo yellow "Removing Caddy volumes..."
-            echo "$caddy_volumes" | xargs docker volume rm 2>/dev/null || true
+
+        # Caddy's certificate/user volume goes only together with Caddy itself
+        if [ "$remove_caddy" = true ] && docker volume inspect caddy-ssl-data >/dev/null 2>&1; then
+            colorized_echo yellow "Removing Caddy volume caddy-ssl-data..."
+            docker volume rm caddy-ssl-data >/dev/null 2>&1 || true
         fi
+    else
+        colorized_echo gray "Data volumes kept (${APP_NAME}-db-data)"
     fi
 
+    # Last: the CLI stays usable until every question above is answered
+    uninstall_remnawave_script
+
     colorized_echo green "Remnawave uninstalled successfully"
-    echo
-    colorized_echo yellow "📁 Your backup is saved at: $final_archive"
+    if [ -n "$final_archive" ]; then
+        echo
+        colorized_echo yellow "📁 Your backup is saved at: $final_archive"
+    fi
 }
 
 install_subpage_command() {
@@ -13313,6 +13605,7 @@ TRUST_PROXY=1
 #MARZBAN_LEGACY_SECRET_KEY=
 EOF
         mf_stamp "$SUB_ENV_FILE"
+        chmod 600 "$SUB_ENV_FILE" 2>/dev/null
         colorized_echo green "✅ Created $SUB_ENV_FILE"
     else
         colorized_echo green "✅ $SUB_ENV_FILE already exists"
@@ -13562,6 +13855,7 @@ TRUST_PROXY=1
 #CLOUDFLARE_ZERO_TRUST_CLIENT_SECRET=
 EOF
     mf_stamp "$SUB_ENV_FILE"
+    chmod 600 "$SUB_ENV_FILE" 2>/dev/null
     colorized_echo green "✅ Created $SUB_ENV_FILE"
     else
         colorized_echo yellow "   Keeping the existing $SUB_ENV_FILE"
@@ -13753,19 +14047,27 @@ install_caddy_for_standalone_subpage() {
             colorized_echo gray "Caddy installation cancelled."
             return 1
         fi
-        cd "$CADDY_DIR"
-        docker compose down 2>/dev/null || true
+        # The running Caddy keeps serving until the new config has validated.
     fi
     
     # Create directory
     mkdir -p "$CADDY_DIR"
     mkdir -p "$CADDY_DIR/logs"
+
+    # Everything below can be put back if the new config does not validate or
+    # the new container does not stay up.
+    local caddy_snap caddy_was_running=false
+    caddy_is_running && caddy_was_running=true
+    caddy_snap=$(mktemp -d)
+    caddy_snapshot_files "$caddy_snap" "$CADDY_DIR/Caddyfile" "$CADDY_DIR/.env" "$CADDY_DIR/docker-compose.yml"
     
     colorized_echo blue "📁 Creating configuration in $CADDY_DIR"
     echo
     
     # Create .env file
     if mf_guard_before_write "$CADDY_DIR/.env" "Caddy .env"; then
+        (umask 077; : > "$CADDY_DIR/.env")
+        chmod 600 "$CADDY_DIR/.env" 2>/dev/null
         cat > "$CADDY_DIR/.env" << EOF
 # Caddy Reverse Proxy for Standalone Subscription-Page
 # Generated on $(date)
@@ -13878,28 +14180,7 @@ EOF
         colorized_echo yellow "   Keeping the existing $CADDY_DIR/Caddyfile"
     fi
     
-    # Start Caddy
-    colorized_echo blue "🚀 Starting Caddy..."
-    cd "$CADDY_DIR"
-    
-    if docker compose up -d 2>&1; then
-        colorized_echo green "✅ Caddy started successfully!"
-    else
-        colorized_echo red "❌ Failed to start Caddy"
-        return 1
-    fi
-    
-    # Wait for Caddy to start
-    sleep 3
-    
-    # Check if running
-    if docker ps --format '{{.Names}}' | grep -q "caddy-remnawave"; then
-        colorized_echo green "✅ Caddy is running"
-    else
-        colorized_echo red "❌ Caddy container is not running"
-        colorized_echo yellow "Check logs with: docker logs caddy-remnawave"
-        return 1
-    fi
+    caddy_install_validate_and_start "$caddy_snap" "$caddy_was_running" "caddy:${CADDY_VERSION}" || return 1
     
     echo
     colorized_echo green "==================================================="
@@ -14823,6 +15104,10 @@ check_images_for_updates() {
     
     # Удаляем временный файл
     rm -f "$result_file"
+
+    # Lets the caller tell "up to date" from "could not check" (registry down).
+    IMAGES_CHECK_SKIPPED=$((image_count - ok_count))
+    [ "$updates_available" = true ] && IMAGES_CHECK_SKIPPED=$skip_count
     
     if [ "$updates_available" = true ]; then
         echo -e "\033[1;33m📦 Updates available:\033[0m"
@@ -14833,6 +15118,20 @@ check_images_for_updates() {
     fi
 }
 
+# Keeps the newest $2 pre-update-* snapshots; every update used to add one forever.
+# Names sort chronologically (pre-update-YYYYmmdd_HHMMSS).
+prune_pre_update_backups() {
+    local root="$1" keep="${2:-5}" count=0 old
+    [ -d "$root" ] || return 0
+    for old in $(ls -1d "$root"/pre-update-* 2>/dev/null | sort -r); do
+        count=$((count + 1))
+        if [ "$count" -gt "$keep" ]; then
+            rm -rf "$old"
+        fi
+    done
+    return 0
+}
+
 # Create a safety backup (database dump + config files) before applying an update.
 # Panel updates can carry breaking DB migrations, so we snapshot first.
 # Returns 0 if a database dump was created, 1 if only config files were saved.
@@ -14840,7 +15139,9 @@ create_pre_update_backup() {
     local backup_root="$APP_DIR/backups"
     local ts=$(date +%Y%m%d_%H%M%S)
     local dest="$backup_root/pre-update-$ts"
-    mkdir -p "$dest" 2>/dev/null
+    # Dumps and .env copies hold every secret of the panel: owner-only.
+    (umask 077; mkdir -p "$dest" 2>/dev/null)
+    chmod 700 "$dest" 2>/dev/null
 
     # Resolve DB container name (default convention, fallback to compose parse)
     local db_container="${APP_NAME}-db"
@@ -14868,8 +15169,8 @@ create_pre_update_backup() {
     local dumped=false
     if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$db_container"; then
         echo -e "\033[38;5;244m   Dumping database '$pg_db' from '$db_container' (may take a moment)...\033[0m"
-        if docker exec -e PGPASSWORD="$pg_pass" "$db_container" \
-            pg_dump -U "$pg_user" -d "$pg_db" --clean --if-exists > "$dest/database.sql" 2>/dev/null \
+        if (umask 077; docker exec -e PGPASSWORD="$pg_pass" "$db_container" \
+            pg_dump -U "$pg_user" -d "$pg_db" --clean --if-exists > "$dest/database.sql" 2>/dev/null) \
             && [ -s "$dest/database.sql" ]; then
             gzip -f "$dest/database.sql" 2>/dev/null
             dumped=true
@@ -14879,6 +15180,9 @@ create_pre_update_backup() {
     else
         echo -e "\033[1;33m   ⚠️  Database container '$db_container' is not running — DB dump skipped\033[0m"
     fi
+
+    chmod 600 "$dest"/* "$dest"/.env* 2>/dev/null
+    prune_pre_update_backups "$backup_root" "${PRE_UPDATE_BACKUP_KEEP:-5}"
 
     if [ "$dumped" = true ]; then
         echo -e "\033[38;5;244m   Saved to: $dest (database.sql.gz + config)\033[0m"
@@ -15192,6 +15496,46 @@ strict_violation_exit_code() {
     return 0
 }
 
+# Major version of the backend the panel is on now. Asks the running container
+# first; when it is stopped, reads the image the container was created from
+# (an image ID, unaffected by a later pull), then the image the compose tag
+# pointed at before the pull ($1, an image ID). Prints "unknown" otherwise.
+get_installed_backend_major() {
+    local prev_image_id="$1" version image_id
+    version=$(get_panel_version 2>/dev/null)
+    if [ -z "$version" ] || [ "$version" = "unknown" ]; then
+        version=""
+        image_id=$(docker inspect --format '{{.Image}}' "$APP_NAME" 2>/dev/null)
+        [ -z "$image_id" ] && image_id="$prev_image_id"
+        [ -n "$image_id" ] && version=$(get_image_panel_version "$image_id" 2>/dev/null)
+    fi
+    version="${version%%.*}"
+    if [ -z "$version" ] || [ "$version" = "unknown" ]; then
+        echo "unknown"
+        return 1
+    fi
+    echo "$version"
+}
+
+# Waits up to $1 seconds for the panel (backend) container itself. Any running
+# compose container (the DB alone) used to count as success. A container
+# with a healthcheck must report "healthy"; one that is restart-looping never
+# passes. Leaves the last seen state in PANEL_READY_STATE.
+wait_panel_container_ready() {
+    local timeout="${1:-90}" waited=0
+    PANEL_READY_STATE=""
+    while [ "$waited" -lt "$timeout" ]; do
+        PANEL_READY_STATE=$(docker inspect "$APP_NAME" \
+            --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' 2>/dev/null)
+        case "$PANEL_READY_STATE" in
+            healthy|running) return 0 ;;
+        esac
+        sleep 2
+        waited=$((waited + 2))
+    done
+    return 1
+}
+
 update_command() {
     check_running_as_root
     if ! is_remnawave_installed; then
@@ -15272,7 +15616,14 @@ update_command() {
     if [ "$images_need_update" = false ]; then
         echo
         echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 50))\033[0m"
-        echo -e "\033[1;32m🎉 All images are already up to date!\033[0m"
+        if [ "${IMAGES_CHECK_SKIPPED:-0}" -ge "$total_images_count" ] 2>/dev/null; then
+            echo -e "\033[1;33m⚠️  Could not check any image for updates (registry unreachable?) — nothing was pulled\033[0m"
+            echo -e "\033[38;5;244m   Check connectivity to the registry and re-run '$APP_NAME update'.\033[0m"
+        elif [ "${IMAGES_CHECK_SKIPPED:-0}" -gt 0 ] 2>/dev/null; then
+            echo -e "\033[1;33m⚠️  No updates found, but ${IMAGES_CHECK_SKIPPED} of ${total_images_count} image(s) could not be checked\033[0m"
+        else
+            echo -e "\033[1;32m🎉 All images are already up to date!\033[0m"
+        fi
 
         # Проверяем .env на устаревшие переменные
         if [ "$has_deprecated_vars" = true ]; then
@@ -15358,6 +15709,12 @@ update_command() {
 
     echo -e "\033[38;5;250m📝 Step 4:\033[0m Downloading new images..."
 
+    # Remember which image the backend tag points at now, so declining a major
+    # upgrade can put the tag back (otherwise the next restart applies it).
+    local backend_ref prev_backend_id=""
+    backend_ref=$(get_backend_image_ref)
+    [ -n "$backend_ref" ] && prev_backend_id=$(docker image inspect -f '{{.Id}}' "$backend_ref" 2>/dev/null)
+
     local pull_exit_code=0
     $COMPOSE -f "$COMPOSE_FILE" pull 2>&1 || pull_exit_code=$?
     
@@ -15373,15 +15730,23 @@ update_command() {
     # exactly what pinning was meant to prevent — instead we detect the jump
     # here, after the pull but before containers are recreated, and require an
     # explicit confirmation. Declining leaves the running containers untouched.
-    local running_major pulled_major
-    running_major=$(get_panel_version 2>/dev/null)
-    running_major="${running_major%%.*}"
+    local running_major pulled_major major_jump=false
+    running_major=$(get_installed_backend_major "$prev_backend_id")
     pulled_major=$(get_target_backend_major)
 
-    if [ -n "$running_major" ] && [ "$running_major" != "unknown" ] && \
-       [ "$pulled_major" != "unknown" ] && [ "$pulled_major" -gt "$running_major" ] 2>/dev/null; then
+    if [ "$pulled_major" != "unknown" ] && [ "$running_major" != "unknown" ] && \
+       [ "$pulled_major" -gt "$running_major" ] 2>/dev/null; then
+        major_jump=true
         echo
         echo -e "\033[1;33m⚠️  MAJOR version jump detected: v${running_major}.x → v${pulled_major}.x\033[0m"
+    elif [ "$pulled_major" != "unknown" ] && [ "$running_major" = "unknown" ]; then
+        # Not knowing what we are upgrading from is no reason to skip the guard.
+        major_jump=true
+        echo
+        echo -e "\033[1;33m⚠️  Cannot tell which major version the panel is on now; the pulled image is v${pulled_major}.x\033[0m"
+    fi
+
+    if [ "$major_jump" = true ]; then
         echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 60))\033[0m"
         echo -e "\033[38;5;250m   A major release can contain breaking changes and irreversible\033[0m"
         echo -e "\033[38;5;250m   database migrations. Read the release notes before continuing:\033[0m"
@@ -15392,12 +15757,28 @@ update_command() {
         echo -e "\033[38;5;250m   Downgrading afterwards requires restoring that backup.\033[0m"
         echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 60))\033[0m"
         echo
-        read -p "Type '$pulled_major' to apply the major upgrade (anything else cancels): " -r major_confirm
+        local major_confirm=""
+        if [ "$running_major" = "unknown" ] && [ "${ASSUME_YES:-false}" = "true" ]; then
+            echo -e "\033[1;33m   --yes given — applying v${pulled_major}.x without confirmation\033[0m"
+            major_confirm="$pulled_major"
+        else
+            read -p "Type '$pulled_major' to apply the major upgrade (anything else cancels): " -r major_confirm
+        fi
         if [ "$major_confirm" != "$pulled_major" ]; then
             echo -e "\033[1;33m⚠️  Major upgrade cancelled — running containers left untouched\033[0m"
-            echo -e "\033[38;5;244m   The new image is downloaded; re-run '$APP_NAME update' when ready.\033[0m"
-            echo -e "\033[38;5;244m   To stay on v${running_major}.x, pin it in docker-compose.yml:\033[0m"
-            echo -e "\033[38;5;244m     image: remnawave/backend:${running_major}\033[0m"
+            local new_backend_id=""
+            [ -n "$backend_ref" ] && new_backend_id=$(docker image inspect -f '{{.Id}}' "$backend_ref" 2>/dev/null)
+            if [ -n "$prev_backend_id" ] && [ "$prev_backend_id" != "$new_backend_id" ] && \
+               docker tag "$prev_backend_id" "$backend_ref" 2>/dev/null; then
+                echo -e "\033[38;5;244m   '$backend_ref' points at the previous image again, so a restart keeps the current version.\033[0m"
+                echo -e "\033[38;5;244m   Re-run '$APP_NAME update' when ready.\033[0m"
+            else
+                echo -e "\033[1;33m   The new image stays tagged as '$backend_ref' — a restart or 'up' would apply it.\033[0m"
+            fi
+            if [ "$running_major" != "unknown" ]; then
+                echo -e "\033[38;5;244m   To stay on v${running_major}.x, pin it in docker-compose.yml:\033[0m"
+                echo -e "\033[38;5;244m     image: remnawave/backend:${running_major}\033[0m"
+            fi
             exit 0
         fi
         echo -e "\033[1;32m✅ Major upgrade confirmed\033[0m"
@@ -15477,6 +15858,8 @@ update_command() {
     if [ "$env_migrated" = false ]; then
         echo -e "\033[38;5;244m   Environment is clean\033[0m"
     fi
+    # Both files carry secrets; older installs created them world-readable.
+    chmod 600 "$ENV_FILE" "$SUB_ENV_FILE" 2>/dev/null
     
     # === ШАГ 6: Перезапуск контейнеров с новыми образами ===
     echo -e "\033[38;5;250m📝 Step 6:\033[0m Recreating containers with new images..."
@@ -15491,23 +15874,18 @@ update_command() {
     fi
     
     # === ШАГ 7: Проверка здоровья сервисов ===
-    echo -e "\033[38;5;250m📝 Step 7:\033[0m Waiting for services to become healthy..."
-    local attempts=0
-    local max_attempts=30
-    
-    while [ $attempts -lt $max_attempts ]; do
-        sleep 2
-        if is_remnawave_up; then
-            echo -e "\033[1;32m✅ All services are healthy\033[0m"
-            break
-        fi
-        attempts=$((attempts + 1))
-        
-        if [ $attempts -eq $max_attempts ]; then
-            echo -e "\033[1;33m⚠️  Services started but may still be initializing\033[0m"
-            echo -e "\033[38;5;8m   Check status with '\033[38;5;15msudo $APP_NAME status\033[38;5;8m'\033[0m"
-        fi
-    done
+    # The panel container itself has to come up — any running compose
+    # container (the DB alone) used to count as success.
+    echo -e "\033[38;5;250m📝 Step 7:\033[0m Waiting for the panel container to become healthy..."
+    if wait_panel_container_ready 90; then
+        echo -e "\033[1;32m✅ Panel container is $PANEL_READY_STATE\033[0m"
+    else
+        echo -e "\033[1;31m❌ The panel container did not come up (state: ${PANEL_READY_STATE:-missing})\033[0m"
+        echo -e "\033[38;5;8m   Logs:   '\033[38;5;15msudo $APP_NAME logs\033[38;5;8m'\033[0m"
+        echo -e "\033[38;5;8m   Status: '\033[38;5;15msudo $APP_NAME status\033[38;5;8m'\033[0m"
+        echo -e "\033[38;5;8m   The safety backup taken before the update is under $APP_DIR/backups/\033[0m"
+        exit 1
+    fi
 
     # v3.0.0: once the panel is confirmed running v3, drop legacy v2 variables
     if check_env_v3_legacy_cleanup_needed; then
@@ -16245,7 +16623,7 @@ usage() {
     echo -e "\033[1;37m📖 Examples:\033[0m"
     echo -e "\033[38;5;244m   sudo $APP_NAME install --name mypanel\033[0m"
     echo -e "\033[38;5;244m   sudo $APP_NAME schedule setup\033[0m"
-    echo -e "\033[38;5;244m   sudo $APP_NAME backup --compress\033[0m"
+    echo -e "\033[38;5;244m   sudo $APP_NAME backup --data-only\033[0m"
     echo -e "\033[38;5;244m   $APP_NAME menu           # Interactive menu\033[0m"
     echo -e "\033[38;5;244m   $APP_NAME                # Same as menu\033[0m"
     echo
@@ -16405,8 +16783,10 @@ command_help() {
             echo -e "   \033[38;5;15m$APP_NAME backup [options]\033[0m"
             echo
             echo -e "\033[1;37mOptions:\033[0m"
-            echo -e "   \033[38;5;15m--compress\033[0m       Create compressed backup"
-            echo -e "   \033[38;5;15m--output <dir>\033[0m   Specify output directory"
+            echo -e "   \033[38;5;15m--no-compress\033[0m       Create uncompressed backup"
+            echo -e "   \033[38;5;15m--data-only\033[0m         Database only (no configs)"
+            echo -e "   \033[38;5;15m--no-reverse-proxy\033[0m  Skip Caddy/Traefik backup"
+            echo -e "   \033[38;5;15m--quiet, -q\033[0m         Minimal output"
             echo
             echo -e "\033[1;37mNote:\033[0m"
             echo -e "   \033[38;5;250mFor automated backups with Telegram delivery,\033[0m"
@@ -16475,6 +16855,42 @@ command_help() {
             echo -e "   \033[38;5;244m$APP_NAME caddy logs\033[0m"
             echo -e "   \033[38;5;244m$APP_NAME caddy reset-user\033[0m"
             ;;
+        up|restart)
+            echo -e "\033[1;37m📖 ${cmd^} Command Help\033[0m"
+            echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 30))\033[0m"
+            echo
+            echo -e "\033[1;37mUsage:\033[0m"
+            echo -e "   \033[38;5;15m$APP_NAME $cmd [options]\033[0m"
+            echo
+            echo -e "\033[1;37mOptions:\033[0m"
+            echo -e "   \033[38;5;15m-n, --no-logs\033[0m    Do not follow logs afterwards"
+            ;;
+        update)
+            echo -e "\033[1;37m📖 Update Command Help\033[0m"
+            echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 30))\033[0m"
+            echo
+            echo -e "\033[1;37mUsage:\033[0m"
+            echo -e "   \033[38;5;15m$APP_NAME update [--yes] [--strict] [--catch-all]\033[0m"
+            echo
+            echo -e "\033[1;37mDescription:\033[0m"
+            echo -e "   \033[38;5;250mUpdates this CLI, pulls newer images and recreates the containers.\033[0m"
+            ;;
+        upgrade-postgres)
+            echo -e "\033[1;37m📖 Upgrade-postgres Command Help\033[0m"
+            echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 30))\033[0m"
+            echo
+            echo -e "\033[1;37mUsage:\033[0m"
+            echo -e "   \033[38;5;15m$APP_NAME upgrade-postgres [--force]\033[0m"
+            echo
+            echo -e "\033[1;37mDescription:\033[0m"
+            echo -e "   \033[38;5;250mDumps the database, moves PostgreSQL to the next major version and restores it.\033[0m"
+            ;;
+        uninstall|down|status|logs|edit|edit-env|edit-env-sub|console|pm2-monitor|subpage|subpage-restart|subpage-token|caddy-standalone|menu|install-script|uninstall-script|update-script)
+            echo -e "\033[1;37mUsage:\033[0m"
+            echo -e "   \033[38;5;15m$APP_NAME $cmd\033[0m"
+            echo
+            echo -e "\033[38;5;250mThis command takes no options. Run '\033[38;5;15m$APP_NAME help\033[38;5;250m' for the full command list.\033[0m"
+            ;;
         *)
             echo -e "\033[1;37m📖 Command Help\033[0m"
             echo -e "\033[38;5;8m$(printf '─%.0s' $(seq 1 20))\033[0m"
@@ -16509,7 +16925,40 @@ smart_usage() {
     fi
 }
 
+# ===== TESTABLE-BLOCK: cli-help-dispatch =====
+# `<command> --help` must only ever print help. The global parser stops at
+# -h/--help, and most commands ignore their arguments, so without this
+# `down --help` stopped the panel and `install --help` started an install.
+# Commands that parse --help themselves are left to do so.
+cli_help_requested() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -h|--help) return 0 ;;
+        esac
+    done
+    return 1
+}
 
+cli_route_help() {
+    local cmd="$1"
+    shift
+    case "$cmd" in
+        ""|help|--help|-h|--version|-v) return 1 ;;
+        backup|restore|schedule|install-subpage|install-subpage-standalone) return 1 ;;
+    esac
+    cli_help_requested "$@" || return 1
+    case "$cmd" in
+        caddy) caddy_command help ;;
+        *) command_help "$cmd" ;;
+    esac
+    return 0
+}
+# ===== END TESTABLE-BLOCK: cli-help-dispatch =====
+
+if cli_route_help "$COMMAND" "$@"; then
+    exit 0
+fi
 
 case "$COMMAND" in
     install) install_command ;;
@@ -16533,7 +16982,7 @@ case "$COMMAND" in
         if is_subpage_standalone; then
             standalone_up_command
         else
-            up_command
+            up_command "$@"
         fi
         ;;
     down) 
@@ -16547,7 +16996,7 @@ case "$COMMAND" in
         if is_subpage_standalone; then
             standalone_restart_command
         else
-            restart_command
+            restart_command "$@"
         fi
         ;;
     status) 

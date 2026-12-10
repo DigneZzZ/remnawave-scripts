@@ -22,14 +22,16 @@ script marks the regions the tests need:
 matching (rather than brace matching) is deliberate: the Caddyfile templates are
 heredocs full of lines that are a bare `}` in column 0.
 
-Blocks: `managed-files`, `caddyfile-template`, `caddy-safety`, `caddyfile-migration`.
+Blocks: `managed-files`, `caddyfile-template`, `caddy-safety`, `caddyfile-migration`,
+`cli-help-dispatch`.
 
 ## Suites
 
 | Suite | Covers |
 |---|---|
 | `test-managed-files.sh` | ownership marker, sha256 sidecar, backup rotation, the guarded-write decision table |
-| `test-caddy-safety.sh` | domain collection, catch-all opt-in, validate-before-reload, health check, automatic rollback, and the 11.09 incident replayed through `migrate_caddyfile` |
+| `test-caddy-safety.sh` | domain collection, catch-all opt-in, validate-before-reload, health check, automatic rollback (also after an interactive "y" replace), the installer's one-off-container validation, restart-loop detection and snapshot restore, and the 11.09 incident replayed through `migrate_caddyfile` |
+| `test-cli-help.sh` | `<command> --help` prints help and never runs the command (runs the real script with `docker`/`curl` stubbed), `-n` still reaches `up`/`restart`, and an inactive UFW is not reported as blocking 80/443 |
 | `test-no-unguarded-writes.sh` | structural scan: every write to a managed config path must be gated |
 | `test-remnanode-version.sh` | old package-based and new bundled node versions, menu/status output with built-in or external Xray, and missing metadata |
 | `test-remnanode-safety.sh` | RemnaNode and the standalone Xray updater: bounded, non-fatal IP lookup; checksum-verified, test-run Xray swap with `xray.bak` rollback; set -e-safe volume counting; pull retry status; running-only status; per-command `--help`/`-n`; `.env` permissions; node-service-only compose edits |
@@ -49,8 +51,9 @@ basic coreutils only), so a real NetBird or package manager on the test host is
 never touched.
 
 `docker` and `curl` are stubbed through a `PATH` shim per sandbox, driven by
-`STUB_CADDY_RUNNING`, `STUB_VALIDATE_EXIT`, `STUB_RELOAD_EXIT`,
-`STUB_DEAD_DOMAINS` and `STUB_DEAD_AFTER_RELOAD`.
+`STUB_CADDY_RUNNING`, `STUB_VALIDATE_EXIT` (exec and one-off `run`),
+`STUB_RELOAD_EXIT`, `STUB_DEAD_DOMAINS`, `STUB_DEAD_AFTER_RELOAD` and
+`STUB_INSPECT_SEQ` (successive `docker inspect` answers, `|`-separated).
 
 ## Seeing a suite fail
 
