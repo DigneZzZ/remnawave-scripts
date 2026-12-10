@@ -4,8 +4,8 @@
 
 [![Лицензия MIT](https://img.shields.io/badge/Лицензия-MIT-yellow.svg)](./LICENSE)
 [![Shell](https://img.shields.io/badge/Язык-Bash-blue.svg)](#)
-[![remnawave.sh](https://img.shields.io/badge/remnawave.sh-6.8.0-blue.svg)](#-remnawave-panel)
-[![remnanode.sh](https://img.shields.io/badge/remnanode.sh-4.6.2-blue.svg)](#-remnanode)
+[![remnawave.sh](https://img.shields.io/badge/remnawave.sh-6.8.1-blue.svg)](#-remnawave-panel)
+[![remnanode.sh](https://img.shields.io/badge/remnanode.sh-4.6.3-blue.svg)](#-remnanode)
 [![Panel](https://img.shields.io/badge/Remnawave_Panel-3.4.x_ready-brightgreen.svg)](#)
 [![Локализация](https://img.shields.io/badge/🌐-RU_|_EN-green.svg)](./README.md)
 
@@ -56,11 +56,11 @@ sudo bash <(curl -Ls https://github.com/DigneZzZ/remnawave-scripts/raw/main/remn
 
 | Скрипт | Версия | Что делает | Документация |
 |---|---|---|---|
-| 🚀 **remnawave.sh** | `6.8.0` | Панель: установка, Caddy, бэкапы, subscription-page | этот файл |
-| 🛰 **remnanode.sh** | `4.6.2` | Нода: Xray-core, логи, автоперезапуск | этот файл |
+| 🚀 **remnawave.sh** | `6.8.1` | Панель: установка, Caddy, бэкапы, subscription-page | этот файл |
+| 🛰 **remnanode.sh** | `4.6.3` | Нода: Xray-core, логи, автоперезапуск | этот файл |
 | 🎭 **selfsteal.sh** | `2.12.0` | Caddy- или Nginx-маскировка для Reality, 11 шаблонов сайтов | [README-selfsteal](./README-selfsteal.md) |
-| 🌐 **wtm.sh** | `1.5.2` | WARP + Tor: WireGuard-outbound для Xray, WARP+ | [README-warp](./README-warp.md) |
-| 🐦 **netbird.sh** | `1.4.2` | NetBird mesh-VPN: CLI / cloud-init / Ansible | [README-netbird](./README-netbird.md) |
+| 🌐 **wtm.sh** | `1.6.2` | WARP + Tor: WireGuard-outbound для Xray, WARP+ | [README-warp](./README-warp.md) |
+| 🐦 **netbird.sh** | `2.0.1` | NetBird mesh-VPN: CLI / cloud-init / Ansible | [README-netbird](./README-netbird.md) |
 
 Каждый скрипт держит себя в актуальном состоянии: проверяет свою версию при `update` (и при
 открытии меню), ставит более новую **без вопросов** и повторяет вашу команду. Загрузка идёт сначала
