@@ -445,14 +445,18 @@ docker() {
 }
 STUB_RUNNING=false
 it "an exited container is not reported as up"
+# The production function was loaded above; a later test installs its own stub.
+# shellcheck disable=SC2218
 is_remnanode_up; assert_rc "$?" 1
 it "an exited container still counts for down/logs/uninstall"
 remnanode_has_containers; assert_success "$?"
 STUB_RUNNING=true
 it "a running container is reported as up"
+# shellcheck disable=SC2218
 is_remnanode_up; assert_success "$?"
 fake_compose() { :; }
 it "no containers is not up"
+# shellcheck disable=SC2218
 is_remnanode_up; assert_rc "$?" 1
 unset -f docker
 
