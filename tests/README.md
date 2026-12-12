@@ -2,6 +2,9 @@
 
 Plain-shell test suites (no bats required — `bash tests/run-tests.sh` is enough).
 
+GitHub Actions runs Bash syntax checks, ShellCheck at error severity, and this
+suite on Ubuntu 22.04 and 24.04 for pull requests and pushes to `main`.
+
 ```bash
 bash tests/run-tests.sh            # everything
 bash tests/test-caddy-safety.sh    # one suite
