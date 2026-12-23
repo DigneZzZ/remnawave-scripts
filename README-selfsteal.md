@@ -2,7 +2,7 @@
 
 # 🎭 Selfsteal — Caddy/Nginx для Reality
 
-[![Версия](https://img.shields.io/badge/selfsteal.sh-2.12.0-blue.svg)](#-что-нового)
+[![Версия](https://img.shields.io/badge/selfsteal.sh-2.13.0-blue.svg)](#-что-нового)
 [![Веб-сервер](https://img.shields.io/badge/Caddy_%7C_Nginx-supported-brightgreen.svg)](#-сравнение-caddy-vs-nginx)
 [![Шаблоны](https://img.shields.io/badge/шаблонов-11_AI--generated-purple.svg)](#-шаблоны-сайтов)
 [![Лицензия MIT](https://img.shields.io/badge/Лицензия-MIT-yellow.svg)](./LICENSE)
@@ -21,6 +21,7 @@
 
 | Версия | Главное |
 |---|---|
+| **2.13.0** | Nginx: сертификат выпускается через HTTP-01 на :80 (при работающем Nginx — через webroot, без простоя), TLS-ALPN — только запасной вариант: `--alpn` больше не смешивается с `--standalone`, временный редирект 443 → 8443 помечается, проверяется и снимается даже при ошибке или прерывании. Продление идёт через webroot и само перезагружает Nginx, старые установки переводятся автоматически. Причина отказа Let's Encrypt выводится явно, полный лог — `/var/log/selfsteal-acme.log`; перебора портов и `--force` при ошибках аккаунта/DNS/лимитов больше нет. Порт 80, занятый чужим сервисом, останавливает установку Nginx с понятным сообщением ([#59](https://github.com/DigneZzZ/remnawave-scripts/issues/59)) |
 | **2.12.0** | `install` без `--caddy`/`--nginx` спрашивает, какой веб-сервер ставить (Enter — Caddy). Флаги, `--force` и запуск без терминала работают как раньше; при уже установленном сервере вопрос не задаётся ([#57](https://github.com/DigneZzZ/remnawave-scripts/issues/57)). Исправлен `selfsteal --help` / `-h` — падал с `show_help: command not found` |
 | **2.11.2** | Новые установки используют `nginx:1.30.7-alpine` с исправлениями nginx2root. Меню и `selfsteal update` проверяют версию установленного NGINX. [Бюллетень NGINX](https://nginx.org/en/security_advisories.html) |
 | **2.11.1** | `--nginx`: перед установкой acme.sh проверяется и при необходимости ставится cron — без `crontab` установщик acme.sh завершается ошибкой, и выпуск сертификата срывался |
@@ -41,7 +42,7 @@
                      Nginx:  /dev/shm/nginx.sock (Unix socket, по умолчанию) или TCP
 ```
 
-**Порты:** `443` — только Xray · `9443` — внутренний TCP веб-сервера (Caddy или Nginx `--tcp`) · `80` — HTTP→HTTPS редирект · `8443+` — ACME TLS-ALPN для Nginx (автоперебор 8443→9443→10443→18443→28443 или `--acme-port`).
+**Порты:** `443` — только Xray · `9443` — внутренний TCP веб-сервера (Caddy или Nginx `--tcp`) · `80` — HTTP→HTTPS редирект и проверка ACME HTTP-01 (для Nginx должен быть свободен и открыт) · `8443` — только запасной ACME TLS-ALPN для Nginx (занят — `10443`, или `--acme-port`).
 
 ## ⚡ Установка
 
@@ -83,7 +84,7 @@ bash <(curl -Ls https://github.com/DigneZzZ/remnawave-scripts/raw/main/selfsteal
 | `--ssl-cert` / `--ssl-key` | Ручной сертификат (fullchain) и ключ |
 | `--h3`, `--quic` | Включить HTTP/3 у Caddy (по умолчанию **выкл**) |
 | `--socket` / `--tcp` | Nginx: Unix socket (дефолт) / TCP-порт |
-| `--acme-port <port>` | Nginx: конкретный порт для ACME TLS-ALPN |
+| `--acme-port <port>` | Nginx: порт для запасного ACME TLS-ALPN (по умолчанию 8443) |
 | `--no-randomize` | Отключить антифингерпринт-мутацию шаблона |
 
 Без `--ssl-cert` в force-режиме скрипт пробует ACME; при неудаче — self-signed.
@@ -133,7 +134,7 @@ docker compose pull nginx &&
 
 | | Caddy | Nginx |
 |---|---|---|
-| SSL | Автоматически (ACME HTTP-01 на :80) | ACME TLS-ALPN (8443+, автоперебор) через acme.sh |
+| SSL | Автоматически (ACME HTTP-01 на :80) | acme.sh: HTTP-01 на :80 (webroot/standalone), запасной — TLS-ALPN через 443 → 8443 |
 | Ручные сертификаты | ✅ `--ssl-cert/--ssl-key` | ✅ `--ssl-cert/--ssl-key` |
 | Подключение от Xray | TCP `127.0.0.1:9443` | **Unix socket** `/dev/shm/nginx.sock` (или TCP) |
 | Путь установки | `/opt/caddy` | `/opt/nginx-selfsteal` |
@@ -268,7 +269,13 @@ selfsteal status                  # статус + проверка сертиф
 
 Строка `SSL:` в шапке главного меню сразу показывает, выдан ли сертификат на используемый домен, доверенный ли он (не self-signed) и сколько дней осталось; подробности — в `status`, лечение — `renew-ssl` / `reissue-cert`.
 
-Для Nginx ACME нужен свободный порт из ряда 8443+ (или задайте `--acme-port`); порт нужен только на время выпуска/обновления.
+Nginx получает сертификат так:
+
+1. Nginx уже запущен и отдаёт `/.well-known/acme-challenge/` на :80 → **HTTP-01 через webroot** (`html/`), без остановки сайта и без трогания 443.
+2. Порт 80 свободен (первая установка) → **HTTP-01 standalone** на :80.
+3. Иначе, или если Let's Encrypt не достучался по HTTP-01 → **TLS-ALPN-01** на 8443 (занят — 10443, или `--acme-port`) с временным правилом `iptables -t nat PREROUTING 443 → 8443` (комментарий `selfsteal-acme`). Правило снимается сразу после попытки, при ошибке и по Ctrl+C; если nat/`comment` недоступны — TLS-ALPN не используется.
+
+После запуска Nginx продление переключается на webroot, а acme.sh сам делает `nginx -s reload`. Продление — `acme-renew.sh` из cron раз в сутки (с блокировкой `flock`). AAAA-запись, не указывающая на этот сервер, останавливает выпуск до обращения к Let's Encrypt — удалите её или исправьте. Полный вывод acme.sh: `/var/log/selfsteal-acme.log`.
 
 До v2.10.1 email ACME-аккаунта собирался из `hostname -f`, из-за чего на типовом VPS получалось `user35123@debian.debian` — Let's Encrypt такой контакт отклоняет (*contact email has invalid domain*), а скрипт затем перебирал резервные порты и выдавал это за проблему с портами. С v2.10.1 контактом становится `admin@<ваш-домен>`, а уже сохранённый битый аккаунт чинится автоматически. Ручное лечение на старых версиях:
 
