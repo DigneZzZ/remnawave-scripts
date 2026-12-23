@@ -1,0 +1,33 @@
+name: Bash checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  bash:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bash syntax
+        run: |
+          for script in ./*.sh tests/*.sh tests/lib/*.sh; do
+            bash -n "$script"
+          done
+      - name: ShellCheck
+        run: shellcheck --severity=error ./*.sh tests/*.sh tests/lib/*.sh
+      - name: Regression tests
+        run: bash tests/run-tests.sh
