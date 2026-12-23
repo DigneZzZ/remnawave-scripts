@@ -1143,7 +1143,7 @@ acme_classify_error() {
         echo "dns"
     elif printf '%s' "$out" | grep -qiE 'is already used by|Address already in use|Can not listen|Please stop it first'; then
         echo "port"
-    elif printf '%s' "$out" | grep -qiE 'acme:error:(connection|unauthorized|tls|incorrectResponse)|Timeout during connect|Invalid response from|Verify error'; then
+    elif printf '%s' "$out" | grep -qiE 'acme:error:(connection|unauthorized|tls|incorrectResponse)|Timeout during connect|Invalid response from|Verify error|Invalid status[.,] Verification error'; then
         echo "reachability"
     elif printf '%s' "$out" | grep -qiE 'Cannot init API|error code: [0-9]|Could not get nonce|Could not resolve host|curl: \([0-9]+\)|Connection refused|Connection reset|No route to host|Network is unreachable|timed out'; then
         # This server could not talk to the CA: no challenge took place
@@ -1526,9 +1526,14 @@ acme_redirect_sweep() {
 # Remove the untagged redirects selfsteal <= 2.12.0 left on 443 when its cron
 # wrapper died in `set -e` or an issuance was interrupted (#59). Exact old
 # rules only, and only when nothing listens on the target port: a listener
-# may mean the admin wants that redirect. Call with the shared lock held.
+# may mean the admin wants that redirect. Deletes on the first run only
+# (marker file): such a rule showing up later is the admin's, its service may
+# just be stopped. Call with the shared lock held.
 acme_legacy_redirect_sweep() {
     local domain="$1" quiet="${2:-true}" conf port removed=0 left chain
+    local marker="$APP_DIR/.legacy-443-cleaned" done_before=false failed=false
+    [ -e "$marker" ] && done_before=true
+    [ "$done_before" = true ] && [ "$quiet" = true ] && return 0
     local ports=("${ACME_LEGACY_PORTS[@]}")
     local -a rule
     command -v iptables >/dev/null 2>&1 && command -v ss >/dev/null 2>&1 || return 0
@@ -1550,17 +1555,29 @@ acme_legacy_redirect_sweep() {
                 [ "$quiet" = true ] || log_warning "443 is redirected to $port, where $(port_holder "$port") listens - left alone. If it is not yours: iptables -t nat -D ${rule[*]}"
                 continue
             fi
+            if [ "$done_before" = true ]; then
+                log_warning "443 is redirected to $port, where nothing listens - Xray gets no new connections. If it is not yours: iptables -t nat -D ${rule[*]}"
+                continue
+            fi
             left=true
             while [ "$left" = true ]; do
                 iptables -w -t nat -D "${rule[@]}" >/dev/null 2>&1 || break
                 removed=$((removed + 1))
                 iptables -w -t nat -C "${rule[@]}" >/dev/null 2>&1 || left=false
             done
-            [ "$left" = false ] || log_error "Could not remove an old redirect: iptables -t nat -D ${rule[*]}"
+            if [ "$left" = false ]; then
+                echo -e "${GRAY}   Removed: iptables -t nat -A ${rule[*]}${NC}"
+            else
+                failed=true
+                log_error "Could not remove an old redirect: iptables -t nat -D ${rule[*]}"
+            fi
         done
     done
     if [ "$removed" -gt 0 ]; then
         log_warning "Removed $removed leftover 443 redirect rule(s) of an older selfsteal version - they kept new connections away from Xray"
+    fi
+    if [ "$failed" = false ]; then
+        : 2>/dev/null > "$marker" || true
     fi
     return 0
 }
@@ -2158,6 +2175,12 @@ done
 
 # Everything else (webroot, standalone, certificates of other tools)
 if [ "$alpn_seen" = true ]; then
+    # --cron would do this first
+    if [ "$(conf_get "$ACME_HOME/account.conf" AUTO_UPGRADE)" = "1" ]; then
+        rc=0
+        "$ACME_HOME/acme.sh" --upgrade --home "$ACME_HOME" >> "$LOG" 2>&1 || rc=$?
+        log "acme.sh --upgrade exit $rc"
+    fi
     for dir in "${others[@]}"; do
         domain="${dir%_ecc}"
         domain="${domain%_mldsa}"

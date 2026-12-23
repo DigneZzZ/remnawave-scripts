@@ -720,6 +720,17 @@ it "wrapper: without ALPN certificates a plain --cron does everything"
 assert_contains "$(cat "$SANDBOX/acme.log")" "ARGS: --cron --home $ACME_HOME"
 
 setup
+make_conf a.example a.example "alpn" 8443
+write_acme_renew_wrapper "$SANDBOX/acme-renew.sh"
+bash "$SANDBOX/acme-renew.sh" > /dev/null 2>&1
+it "wrapper: no acme.sh upgrade unless AUTO_UPGRADE is on"
+assert_not_contains "$(cat "$SANDBOX/acme.log")" "--upgrade"
+echo "AUTO_UPGRADE='1'" >> "$ACME_HOME/account.conf"
+bash "$SANDBOX/acme-renew.sh" > /dev/null 2>&1
+it "wrapper: AUTO_UPGRADE also works next to an ALPN certificate"
+assert_contains "$(cat "$SANDBOX/acme.log")" "ARGS: --upgrade --home $ACME_HOME"
+
+setup
 make_conf example.com example.com alpn 8443
 make_failed_conf example.com
 sed "s/^Le_Webroot=.*/Le_Webroot='alpn'/" "$ACME_HOME/example.com/example.com.conf" > "$SANDBOX/c"
@@ -1005,6 +1016,14 @@ it "old redirects: all copies in both chains are removed, foreign ones kept"
 assert_eq "$(nat_rules)" "-A PREROUTING -p tcp --dport 443 -j REDIRECT --to-ports 5555"
 it "old redirects: the user is told"
 assert_contains "$out" "Removed 6 leftover 443 redirect"
+old_redirect 8443
+out=$(acme_migrate_nginx_install true 2>&1)
+it "old redirects: one that appears after the cleanup is the admin's and stays"
+assert_contains "$(nat_rules)" "-A PREROUTING -p tcp --dport 443 -j REDIRECT --to-ports 8443"
+out=$(acme_migrate_nginx_install false 2>&1)
+it "old redirects: renew-ssl only names it afterwards"
+assert_contains "$(nat_rules)" "-A PREROUTING -p tcp --dport 443 -j REDIRECT --to-ports 8443"
+assert_contains "$out" "iptables -t nat -D PREROUTING -p tcp --dport 443 -j REDIRECT --to-ports 8443"
 
 setup
 nginx_install
@@ -1048,5 +1067,14 @@ it "classifier: a refused connection to the API is not a challenge problem"
 assert_eq "$(acme_classify_error "curl: (7) Failed to connect to acme-v02.api.letsencrypt.org port 443: Connection refused")" "network"
 it "classifier: a challenge the CA saw refused still is"
 assert_eq "$(acme_classify_error "Verify error:203.0.113.10: Fetching http://example.com/: Connection refused")" "reachability"
+for reason in "Connection refused" "Connection reset by peer"; do
+    setup
+    export STUB_LISTEN="" STUB_HTTP_RC=1 STUB_HTTP_OUT="example.com: Invalid status. Verification error details: 203.0.113.10: Fetching http://example.com/.well-known/acme-challenge/x: $reason"
+    run_issue
+    it "HTTP-01 '$reason' (current acme.sh wording) falls back to TLS-ALPN"
+    assert_eq "$(issue_calls)" "2"
+done
+it "classifier: losing the CA while polling is a network problem"
+assert_eq "$(acme_classify_error "example.com: Invalid code. Verification error: curl: (28) timed out")" "network"
 
 finish_suite
