@@ -75,6 +75,12 @@ ACME_LAST_OUTPUT=""
 ACME_LAST_CATEGORY=""
 ACME_ISSUED_METHOD=""
 ACME_ACTIVE_REDIRECT_PORT=""
+# Ports whose untagged 443 REDIRECTs selfsteal <= 2.12.0 could leave behind
+ACME_LEGACY_PORTS=(8443 9443 10443 18443 28443)
+ACME_TRAPS_ON=false
+ACME_PAIR_BACKUP=""
+ACME_PAIR_DIR=""
+ACME_KEY_ARGS=()
 ACME_AAAA_LOCAL=false
 ACME_RUN_TMP=""
 ACME_LOCK_FD=""
@@ -1121,13 +1127,15 @@ acme_run() {
     return $rc
 }
 
-# account | ratelimit | caa | dns | port | reachability | client
+# account | ratelimit | caa | dns | port | reachability | network | client
+# "reachability" needs the CA's own verdict on a challenge; a bare "timed out"
+# or "connection refused" is our connection to the CA ("network").
 acme_classify_error() {
     local out
     out=$(printf '%s\n' "${1:-}" | grep -v '^#define') || out=""
     if printf '%s' "$out" | grep -qiE 'rateLimited|too many (certificates|failed authori[sz]ations|new orders|registrations)'; then
         echo "ratelimit"
-    elif printf '%s' "$out" | grep -qiE 'invalidContact|invalidEmail|contact email has invalid domain|valid public suffix|Register account Error|accountDoesNotExist|externalAccountRequired|Create new account error|Can not (create|register) account'; then
+    elif printf '%s' "$out" | grep -qiE 'invalidContact|invalidEmail|contact email has invalid domain|valid public suffix|accountDoesNotExist|externalAccountRequired'; then
         echo "account"
     elif printf '%s' "$out" | grep -qiE 'acme:error:caa|CAA record'; then
         echo "caa"
@@ -1135,8 +1143,13 @@ acme_classify_error() {
         echo "dns"
     elif printf '%s' "$out" | grep -qiE 'is already used by|Address already in use|Can not listen|Please stop it first'; then
         echo "port"
-    elif printf '%s' "$out" | grep -qiE 'acme:error:(connection|unauthorized|tls|incorrectResponse)|Timeout during connect|Connection refused|Connection reset|No route to host|Invalid response from|Verify error|timed out'; then
+    elif printf '%s' "$out" | grep -qiE 'acme:error:(connection|unauthorized|tls|incorrectResponse)|Timeout during connect|Invalid response from|Verify error'; then
         echo "reachability"
+    elif printf '%s' "$out" | grep -qiE 'Cannot init API|error code: [0-9]|Could not get nonce|Could not resolve host|curl: \([0-9]+\)|Connection refused|Connection reset|No route to host|Network is unreachable|timed out'; then
+        # This server could not talk to the CA: no challenge took place
+        echo "network"
+    elif printf '%s' "$out" | grep -qiE 'Register account Error|Create new account error|Can not (create|register) account'; then
+        echo "account"
     else
         echo "client"
     fi
@@ -1147,7 +1160,7 @@ acme_key_lines() {
     local esc
     esc=$(printf '\033')
     printf '%s\n' "${1:-}" | sed "s/${esc}\[[0-9;]*m//g" \
-        | grep -E 'urn:ietf:params:acme:error:|Verify error|Timeout during connect|rateLimited|DNS problem|Connection refused|already used by|Address already in use|Invalid response|"detail"|Register account Error|Can not listen|error' \
+        | grep -E 'urn:ietf:params:acme:error:|Verify error|Timeout during connect|rateLimited|DNS problem|Connection refused|already used by|Address already in use|Invalid response|"detail"|Register account Error|Can not listen|Cannot init API|curl: |error' \
         | grep -vE '^#define|PRIVATE KEY|BEGIN |_debug|socat' \
         | awk '!seen[$0]++' | head -n 8 | cut -c1-300 || true
 }
@@ -1180,6 +1193,10 @@ acme_report_failure() {
         reachability)
             log_error "Let's Encrypt could not reach this server for the challenge"
             echo -e "${GRAY}   Open port 80 (HTTP-01) in every firewall, including the provider's; check that A/AAAA point here${NC}"
+            ;;
+        network)
+            log_error "This server could not reach the Let's Encrypt API (outbound network problem)"
+            echo -e "${GRAY}   Check outbound HTTPS and DNS: curl -sSI https://acme-v02.api.letsencrypt.org/directory${NC}"
             ;;
         redirect)
             log_error "The temporary 443 redirect for TLS-ALPN could not be set up"
@@ -1225,16 +1242,85 @@ show_acme_troubleshooting() {
 
 # --- acme.sh domain configuration ------------------------------------------
 
-# Path of the acme.sh domain conf (RSA dir first, as acme.sh itself does)
-acme_conf_path() {
-    local d="$1" c
-    for c in "$ACME_HOME/$d/$d.conf" "$ACME_HOME/${d}_ecc/$d.conf"; do
-        if [ -f "$c" ]; then
-            echo "$c"
+# --ecc for a conf in an _ecc directory. acme.sh picks the RSA directory when
+# both exist, even one left by a failed attempt. Sets ACME_KEY_ARGS.
+acme_key_args() {
+    ACME_KEY_ARGS=()
+    case "$(dirname "$1")" in
+        *_ecc) ACME_KEY_ARGS=(--ecc) ;;
+    esac
+}
+
+# Certificate and key exist and belong together
+cert_pair_ok() {
+    local cert="$1" key="$2" cert_pub key_pub
+    [ -s "$cert" ] && [ -s "$key" ] || return 1
+    cert_pub=$(openssl x509 -pubkey -noout -in "$cert" 2>/dev/null) || return 1
+    key_pub=$(openssl pkey -pubout -passin pass: -in "$key" 2>/dev/null) || return 1
+    [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
+}
+
+cert_fingerprint() {
+    openssl x509 -fingerprint -sha256 -noout -in "$1" 2>/dev/null
+}
+
+# Epoch of notBefore ($2 = startdate) or notAfter (enddate); 0 if unreadable
+cert_epoch() {
+    local d
+    d=$(openssl x509 "-$2" -noout -in "$1" 2>/dev/null | cut -d= -f2) || d=""
+    [ -n "$d" ] || { echo 0; return 0; }
+    date -d "$d" +%s 2>/dev/null || date -j -f "%b %d %H:%M:%S %Y %Z" "$d" +%s 2>/dev/null || echo 0
+}
+
+# Confs of certificates acme.sh really issued for the domain: fullchain.cer
+# and key present, matching, covering the domain (expired ones included). A
+# failed issuance leaves only a conf and a key - that is not a certificate.
+acme_issued_confs() {
+    local d="$1" dir
+    for dir in "$ACME_HOME/$d" "$ACME_HOME/${d}_ecc"; do
+        [ -f "$dir/$d.conf" ] || continue
+        cert_pair_ok "$dir/fullchain.cer" "$dir/$d.key" || continue
+        case "$(classify_domain_certificate "$dir/fullchain.cer" "$d")" in
+            valid:*|warning:*|expiring_soon:*|expired) echo "$dir/$d.conf" ;;
+        esac
+    done
+    return 0
+}
+
+# The conf whose certificate may be installed: issued and unexpired; the one
+# matching the installed certificate ($2) first, else the longest-lived.
+acme_usable_conf() {
+    local d="$1" installed="${2:-}" conf cert end best="" best_end=0 fp=""
+    [ -s "$installed" ] && fp=$(cert_fingerprint "$installed")
+    while IFS= read -r conf; do
+        [ -n "$conf" ] || continue
+        cert="$(dirname "$conf")/fullchain.cer"
+        [ "$(classify_domain_certificate "$cert" "$d")" = "expired" ] && continue
+        if [ -n "$fp" ] && [ "$(cert_fingerprint "$cert")" = "$fp" ]; then
+            echo "$conf"
             return 0
         fi
-    done
-    return 1
+        end=$(cert_epoch "$cert" enddate)
+        if [ -z "$best" ] || [ "$end" -gt "$best_end" ]; then
+            best="$conf"
+            best_end="$end"
+        fi
+    done < <(acme_issued_confs "$d")
+    [ -n "$best" ] || return 1
+    echo "$best"
+}
+
+# A working, CA-issued certificate in ssl_dir that is at least as new as
+# acme.sh's: nothing to install.
+acme_installed_is_current() {
+    local conf="$1" ssl_dir="$2" domain="$3" cert
+    cert="$(dirname "$conf")/fullchain.cer"
+    cert_pair_ok "$ssl_dir/fullchain.crt" "$ssl_dir/private.key" || return 1
+    case "$(classify_domain_certificate "$ssl_dir/fullchain.crt" "$domain")" in
+        valid:*|warning:*|expiring_soon:*) ;;
+        *) return 1 ;;
+    esac
+    [ "$(cert_epoch "$ssl_dir/fullchain.crt" startdate)" -ge "$(cert_epoch "$cert" startdate)" ]
 }
 
 acme_conf_get() {
@@ -1372,6 +1458,8 @@ acme_redirect_add() {
     local tools=(iptables)
     [ "$with_v6" = true ] && tools+=(ip6tables)
     acme_redirect_rule "$port"
+    # Before the first rule: a signal right after -I must find it
+    ACME_ACTIVE_REDIRECT_PORT="$port"
     for tool in "${tools[@]}"; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             log_error "$tool is not available - cannot redirect 443 -> $port for TLS-ALPN"
@@ -1388,7 +1476,6 @@ acme_redirect_add() {
             acme_redirect_remove "$port" >/dev/null 2>&1 || true
             return 1
         fi
-        ACME_ACTIVE_REDIRECT_PORT="$port"
     done
     return 0
 }
@@ -1436,12 +1523,138 @@ acme_redirect_sweep() {
     return 0
 }
 
+# Remove the untagged redirects selfsteal <= 2.12.0 left on 443 when its cron
+# wrapper died in `set -e` or an issuance was interrupted (#59). Exact old
+# rules only, and only when nothing listens on the target port: a listener
+# may mean the admin wants that redirect. Call with the shared lock held.
+acme_legacy_redirect_sweep() {
+    local domain="$1" quiet="${2:-true}" conf port removed=0 left chain
+    local ports=("${ACME_LEGACY_PORTS[@]}")
+    local -a rule
+    command -v iptables >/dev/null 2>&1 && command -v ss >/dev/null 2>&1 || return 0
+    for conf in "$ACME_HOME"/*/*.conf; do
+        [ -f "$conf" ] || continue
+        [ "$(acme_conf_get "$conf" Le_RealKeyPath)" = "$APP_DIR/ssl/private.key" ] \
+            || [ "${conf##*/}" = "$domain.conf" ] || continue
+        port=$(acme_conf_get "$conf" Le_TLSPort)
+        [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" != "443" ] || continue
+        [[ " ${ports[*]} " == *" $port "* ]] || ports+=("$port")
+    done
+    for port in "${ports[@]}"; do
+        for chain in PREROUTING OUTPUT; do
+            rule=("$chain" -p tcp --dport 443)
+            [ "$chain" = "OUTPUT" ] && rule+=(-o lo)
+            rule+=(-j REDIRECT --to-ports "$port")
+            iptables -w -t nat -C "${rule[@]}" >/dev/null 2>&1 || continue
+            if port_is_busy "$port"; then
+                [ "$quiet" = true ] || log_warning "443 is redirected to $port, where $(port_holder "$port") listens - left alone. If it is not yours: iptables -t nat -D ${rule[*]}"
+                continue
+            fi
+            left=true
+            while [ "$left" = true ]; do
+                iptables -w -t nat -D "${rule[@]}" >/dev/null 2>&1 || break
+                removed=$((removed + 1))
+                iptables -w -t nat -C "${rule[@]}" >/dev/null 2>&1 || left=false
+            done
+            [ "$left" = false ] || log_error "Could not remove an old redirect: iptables -t nat -D ${rule[*]}"
+        done
+    done
+    if [ "$removed" -gt 0 ]; then
+        log_warning "Removed $removed leftover 443 redirect rule(s) of an older selfsteal version - they kept new connections away from Xray"
+    fi
+    return 0
+}
+
+# --- the installed key/certificate pair ----------------------------------------
+# acme.sh writes key and fullchain one after the other with `cat src > dst`:
+# a missing source or a failure in between leaves an empty or mismatched pair
+# and Nginx does not start any more.
+
+# Put the saved pair back. Keeps the backup (and says where) if that fails.
+acme_pair_restore() {
+    local f rc=0
+    for f in private.key fullchain.crt; do
+        if [ -e "$ACME_PAIR_BACKUP/$f" ]; then
+            cmp -s "$ACME_PAIR_BACKUP/$f" "$ACME_PAIR_DIR/$f" && continue
+            cp -p "$ACME_PAIR_BACKUP/$f" "$ACME_PAIR_DIR/$f" || rc=1
+        else
+            rm -f "$ACME_PAIR_DIR/$f" || rc=1
+        fi
+    done
+    if [ $rc -ne 0 ]; then
+        log_error "Could not restore the previous certificate in $ACME_PAIR_DIR - a copy is in $ACME_PAIR_BACKUP"
+        ACME_PAIR_BACKUP=""
+    fi
+    return $rc
+}
+
+acme_pair_forget() {
+    [ -n "$ACME_PAIR_BACKUP" ] && rm -rf "$ACME_PAIR_BACKUP"
+    ACME_PAIR_BACKUP=""
+    ACME_PAIR_DIR=""
+    return 0
+}
+
+# acme_run for commands that write into ssl_dir. $1 = install: any failure
+# puts the old pair back; $1 = issue: only when the pair is not valid (a new
+# certificate whose reload hook failed is kept).
+acme_run_guarded() {
+    local mode="$1" ssl_dir="$2" rc=0 f own_traps=false
+    shift 2
+    ACME_LAST_OUTPUT=""
+    ACME_PAIR_BACKUP=$(mktemp -d "$ssl_dir/.acme-backup.XXXXXX") || {
+        ACME_PAIR_BACKUP=""
+        log_error "Could not back up the certificate in $ssl_dir - nothing changed"
+        return 1
+    }
+    ACME_PAIR_DIR="$ssl_dir"
+    for f in private.key fullchain.crt; do
+        [ -e "$ssl_dir/$f" ] || continue
+        if ! cp -p "$ssl_dir/$f" "$ACME_PAIR_BACKUP/$f"; then
+            log_error "Could not back up $ssl_dir/$f - nothing changed"
+            acme_pair_forget
+            return 1
+        fi
+    done
+    if [ "$ACME_TRAPS_ON" != true ]; then
+        acme_redirect_traps_on
+        own_traps=true
+    fi
+    acme_run "$@" || rc=$?
+    if ! cert_pair_ok "$ssl_dir/fullchain.crt" "$ssl_dir/private.key"; then
+        [ $rc -eq 0 ] && log_error "acme.sh reported success but left no valid key/certificate pair in $ssl_dir"
+        acme_pair_restore || true
+        [ $rc -eq 0 ] && rc=1
+    elif [ $rc -ne 0 ] && [ "$mode" = "install" ]; then
+        acme_pair_restore || true
+    fi
+    acme_pair_forget
+    [ "$own_traps" = true ] && acme_redirect_traps_off
+    return $rc
+}
+
+# Install the certificate of an acme.sh conf into ssl_dir; $3 = reload command
+acme_install_cert() {
+    local conf="$1" ssl_dir="$2" reload_cmd="${3:-}" domain
+    domain=$(basename "$conf" .conf)
+    acme_key_args "$conf"
+    local args=(--install-cert -d "$domain")
+    [ ${#ACME_KEY_ARGS[@]} -gt 0 ] && args+=("${ACME_KEY_ARGS[@]}")
+    args+=(--key-file "$ssl_dir/private.key" --fullchain-file "$ssl_dir/fullchain.crt")
+    [ -n "$reload_cmd" ] && args+=(--reloadcmd "$reload_cmd")
+    acme_run_guarded install "$ssl_dir" "${args[@]}"
+}
+
 acme_redirect_emergency_cleanup() {
     if [ -n "${ACME_ACTIVE_REDIRECT_PORT:-}" ]; then
         acme_redirect_remove "$ACME_ACTIVE_REDIRECT_PORT" || true
     fi
     if [ -n "${ACME_RUN_TMP:-}" ]; then
         rm -f "$ACME_RUN_TMP"
+    fi
+    if [ -n "${ACME_PAIR_BACKUP:-}" ]; then
+        cert_pair_ok "$ACME_PAIR_DIR/fullchain.crt" "$ACME_PAIR_DIR/private.key" || acme_pair_restore || true
+        acme_pair_forget
     fi
     return 0
 }
@@ -1458,12 +1671,14 @@ acme_on_signal() {
 }
 
 acme_redirect_traps_on() {
+    ACME_TRAPS_ON=true
     trap acme_on_exit EXIT
     trap 'acme_on_signal 130' INT
     trap 'acme_on_signal 143' TERM
 }
 
 acme_redirect_traps_off() {
+    ACME_TRAPS_ON=false
     trap cleanup_on_error EXIT
     trap - INT TERM
 }
@@ -1515,24 +1730,28 @@ ensure_socat() {
 acme_handle_result() {
     local rc="$1" domain="$2" ssl_dir="$3" method="$4"
     if [ "$rc" -eq 2 ]; then
-        log_info "A valid certificate for $domain already exists and is not due - installing it"
+        local conf
+        if ! conf=$(acme_usable_conf "$domain" "$ssl_dir/fullchain.crt"); then
+            log_error "acme.sh says the certificate for $domain is not due, but has no valid certificate files for it"
+            echo -e "${GRAY}   Request a new one with: $APP_NAME renew-ssl (option 2)${NC}"
+            ACME_LAST_CATEGORY="client"
+            return 1
+        fi
         rc=0
-        acme_run --install-cert -d "$domain" \
-            --key-file "$ssl_dir/private.key" \
-            --fullchain-file "$ssl_dir/fullchain.crt" || rc=$?
+        if acme_installed_is_current "$conf" "$ssl_dir" "$domain"; then
+            log_info "The installed certificate for $domain is valid and not due"
+        else
+            log_info "A valid certificate for $domain already exists and is not due - installing it"
+            acme_install_cert "$conf" "$ssl_dir" || rc=$?
+        fi
     fi
-    if [ "$rc" -eq 0 ] && [ -s "$ssl_dir/private.key" ] && [ -s "$ssl_dir/fullchain.crt" ]; then
+    if [ "$rc" -eq 0 ]; then
         chmod 600 "$ssl_dir/private.key" 2>/dev/null || true
         chmod 644 "$ssl_dir/fullchain.crt" 2>/dev/null || true
         ACME_ISSUED_METHOD="$method"
         ACME_LAST_CATEGORY=""
         log_success "Certificate issued and installed ($method)"
         return 0
-    fi
-    if [ "$rc" -eq 0 ]; then
-        log_error "acme.sh reported success but the certificate files were not created in $ssl_dir"
-        ACME_LAST_CATEGORY="client"
-        return 1
     fi
     ACME_LAST_CATEGORY=$(acme_classify_error "$ACME_LAST_OUTPUT")
     return 1
@@ -1560,7 +1779,7 @@ acme_issue_http() {
     check_firewall_port 80 || true
     echo -e "${GRAY}This may take a minute...${NC}"
     local rc=0
-    acme_run "${args[@]}" || rc=$?
+    acme_run_guarded issue "$ssl_dir" "${args[@]}" || rc=$?
     acme_handle_result "$rc" "$domain" "$ssl_dir" "$method"
 }
 
@@ -1587,13 +1806,14 @@ acme_issue_alpn() {
         check_firewall_port "$port" || true
         log_info "Issuing certificate via TLS-ALPN-01 (temporary redirect 443 -> $port)..."
         echo -e "${GRAY}This may take a minute...${NC}"
+        acme_redirect_traps_on
         if ! acme_redirect_add "$port" "$with_v6"; then
+            acme_redirect_traps_off
             ACME_LAST_CATEGORY="redirect"
             return 1
         fi
-        acme_redirect_traps_on
         rc=0
-        acme_run --issue "$@" --alpn --tlsport "$port" || rc=$?
+        acme_run_guarded issue "$ssl_dir" --issue "$@" --alpn --tlsport "$port" || rc=$?
         acme_redirect_remove "$port" || true
         acme_redirect_traps_off
         if acme_handle_result "$rc" "$domain" "$ssl_dir" "alpn"; then
@@ -1700,64 +1920,95 @@ issue_ssl_certificate() {
 
 # After Nginx is up: renew through the webroot (no downtime, 443 untouched)
 # and let acme.sh reload Nginx after a renewal. Idempotent; with quiet=true
-# it prints only what it changes.
+# it prints only what it changes. $4 swap: may replace a working certificate
+# that did not come from acme.sh (self-signed) - explicit renew-ssl only.
 acme_finalize_nginx() {
-    local domain="$1" quiet="${2:-false}" attempts="${3:-1}"
+    local rc=0 own_lock=false
+    if [ -z "$ACME_LOCK_FD" ]; then
+        if ! acme_lock 60; then
+            log_warning "A certificate renewal is running - renewal settings left unchanged"
+            return 1
+        fi
+        own_lock=true
+    fi
+    _acme_finalize_nginx "$@" || rc=$?
+    [ "$own_lock" = true ] && acme_unlock
+    return $rc
+}
+
+# The conf installs into our ssl directory (or nowhere yet)
+acme_conf_is_ours() {
+    case "$(acme_conf_get "$1" Le_RealKeyPath)" in
+        ""|"$APP_DIR/ssl/private.key") return 0 ;;
+    esac
+    return 1
+}
+
+_acme_finalize_nginx() {
+    local domain="$1" quiet="${2:-false}" attempts="${3:-1}" swap="${4:-false}"
     [ "$WEB_SERVER" = "nginx" ] && [ -n "$domain" ] || return 0
     check_acme_installed || return 0
-    local conf
-    conf=$(acme_conf_path "$domain") || return 0
-    if [ -f "$APP_DIR/.env" ] && grep -q '^# SSL: Manual' "$APP_DIR/.env" 2>/dev/null; then
+    if grep -q '^# SSL: Manual' "$APP_DIR/.env" 2>/dev/null; then
         return 0
     fi
-    local key_path
-    key_path=$(acme_conf_get "$conf" Le_RealKeyPath)
-    # Installed somewhere else: not ours to rewire
-    if [ -n "$key_path" ] && [ "$key_path" != "$APP_DIR/ssl/private.key" ]; then
-        return 0
-    fi
+    local confs
+    confs=$(acme_issued_confs "$domain")
+    [ -n "$confs" ] || return 0
     if ! nginx_container_running; then
         [ "$quiet" = true ] || log_warning "Nginx is not running - renewal settings for $domain left unchanged"
         return 0
     fi
 
-    local rc=0 method i ok=false
-    method=$(acme_conf_method "$conf")
-    case "$method" in
-        standalone|alpn)
+    # Renewal method: only the acme.sh conf changes, ssl/ is not touched. An
+    # expired certificate counts too - its renewals are what #59 broke.
+    local rc=0 conf method i probed=""
+    while IFS= read -r conf; do
+        acme_conf_is_ours "$conf" || continue
+        method=$(acme_conf_method "$conf")
+        [ "$method" = "standalone" ] || [ "$method" = "alpn" ] || continue
+        if [ -z "$probed" ]; then
+            probed=failed
             for ((i = 1; i <= attempts; i++)); do
                 if acme_webroot_selftest "$domain"; then
-                    ok=true
+                    probed=ok
                     break
                 fi
                 [ "$i" -lt "$attempts" ] && sleep 1
             done
-            if [ "$ok" = true ]; then
-                if acme_conf_set_webroot "$conf" "$HTML_DIR"; then
-                    log_success "Renewals for $domain now use HTTP-01 via the running Nginx (webroot): no downtime, port 443 untouched"
-                else
-                    log_warning "Could not update $conf - renewals keep using $method"
-                    rc=1
-                fi
-            else
-                [ "$quiet" = true ] || log_warning "Nginx does not serve /.well-known/acme-challenge/ on port 80 - renewals for $domain keep using $method"
-                rc=1
-            fi
-            ;;
-    esac
-
-    local reload
-    reload=$(acme_conf_get "$conf" Le_ReloadCmd)
-    if [ -z "$reload" ] || [ -z "$key_path" ]; then
-        if acme_run --install-cert -d "$domain" \
-            --key-file "$APP_DIR/ssl/private.key" \
-            --fullchain-file "$APP_DIR/ssl/fullchain.crt" \
-            --reloadcmd "docker exec $CONTAINER_NAME nginx -s reload"; then
-            log_success "Renewed certificates are loaded by Nginx automatically (reload hook registered)"
+        fi
+        if [ "$probed" != ok ]; then
+            [ "$quiet" = true ] || log_warning "Nginx does not serve /.well-known/acme-challenge/ on port 80 - renewals for $domain keep using $method"
+            rc=1
+        elif acme_conf_set_webroot "$conf" "$HTML_DIR"; then
+            log_success "Renewals for $domain now use HTTP-01 via the running Nginx (webroot): no downtime, port 443 untouched"
         else
-            log_warning "Could not register the Nginx reload hook (see $ACME_LOG_FILE)"
+            log_warning "Could not update $conf - renewals keep using $method"
             rc=1
         fi
+    done <<< "$confs"
+
+    # Reload hook, or a certificate acme.sh has but Nginx does not
+    local ssl_dir="$APP_DIR/ssl" cert key_path
+    conf=$(acme_usable_conf "$domain" "$ssl_dir/fullchain.crt") || return $rc
+    acme_conf_is_ours "$conf" || return $rc
+    cert="$(dirname "$conf")/fullchain.cer"
+    key_path=$(acme_conf_get "$conf" Le_RealKeyPath)
+    if cert_pair_ok "$ssl_dir/fullchain.crt" "$ssl_dir/private.key"; then
+        if [ "$(cert_fingerprint "$ssl_dir/fullchain.crt")" = "$(cert_fingerprint "$cert")" ]; then
+            [ -z "$(acme_conf_get "$conf" Le_ReloadCmd)" ] || [ -z "$key_path" ] || return $rc
+        elif acme_installed_is_current "$conf" "$ssl_dir" "$domain"; then
+            return $rc
+        elif [ "$swap" != true ] && { [ -z "$key_path" ] \
+            || [ "$(classify_domain_certificate "$ssl_dir/fullchain.crt")" = "selfsigned" ]; }; then
+            [ "$quiet" = true ] || log_info "acme.sh has a valid certificate for $domain that is not installed - options 1 and 2 of '$APP_NAME renew-ssl' install one"
+            return $rc
+        fi
+    fi
+    if acme_install_cert "$conf" "$ssl_dir" "docker exec $CONTAINER_NAME nginx -s reload"; then
+        log_success "Renewed certificates are loaded by Nginx automatically (reload hook registered)"
+    else
+        log_warning "Could not install the certificate / register the Nginx reload hook; the previous files are kept (see $ACME_LOG_FILE)"
+        rc=1
     fi
     return $rc
 }
@@ -1778,7 +2029,9 @@ write_acme_renew_wrapper() {
 # `acme.sh --cron`. A TLS-ALPN-01 certificate needs Let's Encrypt's
 # connection to 443 redirected to its Le_TLSPort while Xray keeps 443:
 # each such certificate is renewed on its own with only its redirect in
-# place, and the redirect is removed again whatever happens.
+# place, and the redirect is removed again whatever happens. `--cron` cannot
+# leave a certificate out and would retry these without a redirect, so with
+# such certificates around the others are renewed one by one as well.
 PATH="__PATH__"
 HOME="__HOME__"
 export PATH HOME
@@ -1849,21 +2102,41 @@ if command -v ip6tables > /dev/null 2>&1 && ip -6 -o addr show scope global 2> /
 fi
 now=$(date +%s)
 
+# acme.sh --renew for the conf at hand ($domain, $dir)
+renew() {
+    local rc=0
+    local -a key_args=()
+    case "$dir" in
+        *_ecc) key_args=(--ecc) ;;
+        *_mldsa) key_args=(--mldsa) ;;
+    esac
+    "$ACME_HOME/acme.sh" --renew -d "$domain" "${key_args[@]}" --home "$ACME_HOME" >> "$LOG" 2>&1 || rc=$?
+    log "$domain: acme.sh --renew exit $rc"
+    note_rc "$rc"
+}
+
+others=()
+alpn_seen=false
 for conf in "$ACME_HOME"/*/*.conf; do
     [ -f "$conf" ] || continue
     dir=$(basename "$(dirname "$conf")")
     domain="${dir%_ecc}"
+    domain="${domain%_mldsa}"
     [ "$conf" = "$ACME_HOME/$dir/$domain.conf" ] || continue
+    # Never issued (a failed attempt): acme.sh --cron skips these too
+    [ -n "$(conf_get "$conf" Le_CertCreateTime)" ] || continue
     webroot=$(conf_get "$conf" Le_Webroot)
-    [ "${webroot%%,*}" = "alpn" ] || continue
+    if [ "${webroot%%,*}" != "alpn" ]; then
+        others+=("$dir")
+        continue
+    fi
+    alpn_seen=true
     next=$(conf_get "$conf" Le_NextRenewTime)
     if [ -n "$next" ] && [ "$now" -lt "$next" ] 2> /dev/null; then
         continue
     fi
     port=$(conf_get "$conf" Le_TLSPort)
     port=${port:-443}
-    key_args=()
-    [ "$dir" != "$domain" ] && key_args=(--ecc)
     rule=(-p tcp --dport 443 -m comment --comment "$TAG" -j REDIRECT --to-ports "$port")
     if [ "$port" != "443" ]; then
         if ! iptables -w -t nat -I PREROUTING 1 "${rule[@]}" >> "$LOG" 2>&1 \
@@ -1879,18 +2152,23 @@ for conf in "$ACME_HOME"/*/*.conf; do
         fi
     fi
     log "$domain: TLS-ALPN renewal (443 -> $port)"
-    rc=0
-    "$ACME_HOME/acme.sh" --renew -d "$domain" "${key_args[@]}" --home "$ACME_HOME" >> "$LOG" 2>&1 || rc=$?
+    renew
     sweep
-    log "$domain: acme.sh --renew exit $rc"
-    note_rc "$rc"
 done
 
 # Everything else (webroot, standalone, certificates of other tools)
-rc=0
-"$ACME_HOME/acme.sh" --cron --home "$ACME_HOME" >> "$LOG" 2>&1 || rc=$?
-log "acme.sh --cron exit $rc"
-note_rc "$rc"
+if [ "$alpn_seen" = true ]; then
+    for dir in "${others[@]}"; do
+        domain="${dir%_ecc}"
+        domain="${domain%_mldsa}"
+        renew
+    done
+else
+    rc=0
+    "$ACME_HOME/acme.sh" --cron --home "$ACME_HOME" >> "$LOG" 2>&1 || rc=$?
+    log "acme.sh --cron exit $rc"
+    note_rc "$rc"
+fi
 exit "$worst"
 WRAPPER_EOF
     content=${content//__VERSION__/"$SCRIPT_VERSION"}
@@ -1918,12 +2196,13 @@ WRAPPER_EOF
 # Crontab text in, crontab text out: keep the first line running the wrapper
 # (a custom schedule survives), drop duplicates of it and acme.sh's own
 # `acme.sh --cron` job for this ACME_HOME (the wrapper runs it under the
-# lock), leave every other line alone.
+# lock), leave every other line - comments included - alone.
 crontab_with_wrapper() {
     local current="$1" wrapper="$2"
     {
         [ -n "$current" ] && printf '%s\n' "$current"
     } | awk -v w="$wrapper" -v h="$ACME_HOME" '
+        /^[ \t]*#/ { print; next }
         index($0, w) { if (!kept) { print; kept = 1 }; next }
         index($0, h) && $0 ~ /acme\.sh"? +--cron/ { next }
         { print }
@@ -1935,7 +2214,7 @@ crontab_without_wrapper() {
     local current="$1" wrapper="$2"
     {
         [ -n "$current" ] && printf '%s\n' "$current"
-    } | awk -v w="$wrapper" '!index($0, w)'
+    } | awk -v w="$wrapper" '/^[ \t]*#/ || !index($0, w)'
 }
 
 # Sets ACME_CRON_CHANGED
@@ -2040,18 +2319,19 @@ acme_migrate_nginx_install() {
     local domain
     domain=$(grep -m1 "^SELF_STEAL_DOMAIN=" "$APP_DIR/.env" 2>/dev/null | cut -d= -f2-) || domain=""
     [ -n "$domain" ] || return 0
-    acme_conf_path "$domain" >/dev/null || return 0
     if grep -q '^# SSL: Manual' "$APP_DIR/.env" 2>/dev/null; then
         return 0
     fi
 
-    # Never sweep under a running renewal: it owns its redirect
-    if acme_lock 0; then
-        acme_redirect_sweep
-        acme_unlock
+    # A running renewal owns its redirect and its files: next time then
+    acme_lock 0 || return 0
+    acme_redirect_sweep
+    acme_legacy_redirect_sweep "$domain" "$quiet"   # reads Le_TLSPort: before finalize
+    if [ -f "$APP_DIR/acme-renew.sh" ] || [ -n "$(acme_issued_confs "$domain")" ]; then
+        setup_ssl_auto_renewal true || true
     fi
-    setup_ssl_auto_renewal true || true
     acme_finalize_nginx "$domain" "$quiet" || true
+    acme_unlock
     return 0
 }
 
@@ -5399,6 +5679,8 @@ renew_ssl_command() {
         1)
             echo
             if renew_ssl_certificates; then
+                # Explicit request: a valid acme.sh certificate may replace a self-signed one
+                acme_finalize_nginx "$domain" true 1 true || true
                 nginx_apply_certificate
                 echo
                 show_ssl_certificate_info "$APP_DIR/ssl/fullchain.crt" "$domain"

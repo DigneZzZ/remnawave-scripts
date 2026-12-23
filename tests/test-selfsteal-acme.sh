@@ -7,6 +7,9 @@
 . "$(cd "$(dirname "$0")" && pwd)/lib/harness.sh"
 SUITE_NAME="selfsteal-acme"
 SELFSTEAL_SCRIPT="${1:-$REPO_ROOT/selfsteal.sh}"
+# ACME_SH_REAL=/path/to/acme.sh runs every --install-cert through the real
+# acme.sh (offline, HOME and --home inside the sandbox) instead of the stub.
+export ACME_SH_REAL="${ACME_SH_REAL:-}"
 
 # Every top-level function plus the ACME_* settings. Heredoc bodies are
 # skipped while looking for the closing brace (the cron wrapper template has
@@ -43,7 +46,54 @@ sleep() { :; }
 cleanup_on_error() { :; }   # the script's EXIT trap; restored after TLS-ALPN
 
 STUB_BIN_TEMPLATE="$(mktemp -d)"
-trap 'rm -rf "$STUB_BIN_TEMPLATE"; teardown_sandbox' EXIT
+trap 'rm -rf "$STUB_BIN_TEMPLATE" "$STUB_BIN_TEMPLATE.fixtures"; teardown_sandbox' EXIT
+
+# Key/certificate pairs for example.com in $FIXTURES: le (current), le-old
+# (issued earlier), le-expired, self (self-signed)
+export FIXTURES="$STUB_BIN_TEMPLATE.fixtures"
+make_fixtures() (
+    set -e
+    mkdir -p "$FIXTURES/ca/new"
+    cd "$FIXTURES/ca"
+    : > index.txt
+    echo 1000 > serial
+    cat > ca.cnf <<'EOF'
+[ca]
+default_ca = d
+[d]
+dir = .
+database = ./index.txt
+new_certs_dir = ./new
+serial = ./serial
+default_md = sha256
+policy = p
+unique_subject = no
+x509_extensions = leaf
+[p]
+commonName = supplied
+[req]
+distinguished_name = dn
+[dn]
+[leaf]
+subjectAltName = DNS:example.com
+[v3ca]
+basicConstraints = critical,CA:TRUE
+EOF
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/O=Test CA/CN=Test CA" \
+        -config ca.cnf -extensions v3ca -keyout ca.key -out ca.crt
+    now=$(date +%s)
+    stamp() { date -u -d "@$1" +%Y%m%d%H%M%SZ 2>/dev/null || date -u -r "$1" +%Y%m%d%H%M%SZ; }
+    issue() {   # name start-offset-days end-offset-days
+        openssl req -newkey rsa:2048 -nodes -subj "/CN=example.com" -config ca.cnf -keyout "../$1.key" -out "$1.csr"
+        openssl ca -batch -notext -config ca.cnf -cert ca.crt -keyfile ca.key -in "$1.csr" -out "../$1.crt" \
+            -startdate "$(stamp $((now + $2 * 86400)))" -enddate "$(stamp $((now + $3 * 86400)))"
+    }
+    issue le -1 89
+    issue le-old -40 50
+    issue le-expired -100 -10
+    openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=example.com" \
+        -config ca.cnf -extensions leaf -keyout ../self.key -out ../self.crt
+) > /dev/null 2>&1
 
 write_stubs() {
     local bin="$1"
@@ -57,6 +107,8 @@ table=filter
 if [ "${1:-}" = "-t" ]; then table=$2; shift 2; fi
 op=$1; chain=${2:-}
 shift 2 2>/dev/null || shift $#
+set -- "${@/#--to-port/--to-ports}"
+set -- "${@/#--to-portss/--to-ports}"
 if [ "$table" = nat ]; then
     if [ -n "${STUB_NAT_UNAVAILABLE:-}" ]; then
         echo "$tool v1.8.9 (nf_tables): table 'nat' does not exist" >&2
@@ -71,6 +123,7 @@ if [ "$table" = nat ]; then
                 exit 2
             fi
             { echo "-A $chain $*"; cat "$state"; } > "$state.new" && mv "$state.new" "$state"
+            [ -z "${STUB_SIGNAL_ON_ADD:-}" ] || kill -TERM "$STUB_SIGNAL_ON_ADD"
             ;;
         -C) grep -qxF -- "-A $chain $*" "$state" ;;
         -D)
@@ -145,6 +198,7 @@ STUB
 echo "$*" >> "$SANDBOX/docker.log"
 case "$1" in
     ps) [ "${STUB_NGINX_RUNNING:-0}" = 1 ] && echo "nginx-selfsteal"; exit 0 ;;
+    exec) exit "${STUB_RELOAD_RC:-0}" ;;
 esac
 exit 0
 STUB
@@ -197,8 +251,8 @@ for a in "$@"; do
     prev=$a
 done
 write_files() {
-    [ -n "$key" ] && echo KEY > "$key"
-    [ -n "$full" ] && echo CERT > "$full"
+    [ -n "$key" ] && cat "$FIXTURES/le.key" > "$key"
+    [ -n "$full" ] && cat "$FIXTURES/le.crt" > "$full"
     return 0
 }
 case "$mode" in
@@ -222,7 +276,29 @@ case "$mode" in
         [ "$rc" = 0 ] && write_files
         exit "$rc"
         ;;
-    install) write_files; exit 0 ;;
+    install)
+        # _installcert of acme.sh: RSA directory first unless --ecc, settings
+        # saved up front, then plain `cat src > dst`, then the reload command
+        if [ -n "$ACME_SH_REAL" ]; then
+            mkdir -p "$SANDBOX/home"
+            HOME="$SANDBOX/home" exec sh "$ACME_SH_REAL" "$@" --home "$SANDBOX/acme"
+        fi
+        dir="$SANDBOX/acme/$domain"; reload=""; prev=""
+        [ -d "$dir" ] || dir="${dir}_ecc"
+        for a in "$@"; do
+            [ "$a" = "--ecc" ] && dir="$SANDBOX/acme/${domain}_ecc"
+            [ "$prev" = "--reloadcmd" ] && reload=$a
+            prev=$a
+        done
+        conf="$dir/$domain.conf"
+        grep -vE '^(Le_RealKeyPath|Le_ReloadCmd)=' "$conf" > "$conf.new"
+        printf "Le_RealKeyPath='%s'\nLe_ReloadCmd='%s'\n" "$key" "$reload" >> "$conf.new"
+        mv "$conf.new" "$conf"
+        cat "$dir/$domain.key" > "$key" || exit 1
+        cat "$dir/fullchain.cer" > "$full" || exit 1
+        [ -z "$reload" ] || eval "$reload" || { echo "Reload error for: $domain"; exit 1; }
+        exit 0
+        ;;
     renew)
         echo "Renew: $domain"
         rcvar="STUB_RENEW_RC_${domain//[.-]/_}"
@@ -235,6 +311,7 @@ STUB
     chmod +x "$bin"/*
 }
 write_stubs "$STUB_BIN_TEMPLATE"
+make_fixtures || { echo "FATAL: could not create test certificates" >&2; exit 1; }
 
 setup() {
     teardown_sandbox
@@ -255,16 +332,18 @@ setup() {
     ACME_PORT=""
     ACME_LOCK_FD=""
     ACME_ACTIVE_REDIRECT_PORT=""
+    ACME_TRAPS_ON=false
+    ACME_PAIR_BACKUP=""
     unset STUB_LISTEN STUB_AAAA STUB_LOCAL_V6 STUB_NGINX_RUNNING STUB_WEBROOT_OK \
         STUB_HTTP_RC STUB_HTTP_OUT STUB_ALPN_RC STUB_ALPN_OUT STUB_ALPN_BUSY_PORTS \
         STUB_IPT_ADD_FAIL STUB_IPT_DEL_FAIL STUB_IPT_QUOTE STUB_NAT_UNAVAILABLE \
         STUB_INPUT_RULES STUB_INPUT_ACCEPT_PORTS STUB_RENEW_RC STUB_CRON_RC \
-        STUB_FLOCK_RC STUB_SIGNAL_PID
+        STUB_FLOCK_RC STUB_SIGNAL_PID STUB_SIGNAL_ON_ADD STUB_RELOAD_RC
     export STUB_LISTEN STUB_AAAA STUB_LOCAL_V6 STUB_NGINX_RUNNING STUB_WEBROOT_OK \
         STUB_HTTP_RC STUB_HTTP_OUT STUB_ALPN_RC STUB_ALPN_OUT STUB_ALPN_BUSY_PORTS \
         STUB_IPT_ADD_FAIL STUB_IPT_DEL_FAIL STUB_IPT_QUOTE STUB_NAT_UNAVAILABLE \
         STUB_INPUT_RULES STUB_INPUT_ACCEPT_PORTS STUB_RENEW_RC STUB_CRON_RC \
-        STUB_FLOCK_RC STUB_SIGNAL_PID
+        STUB_FLOCK_RC STUB_SIGNAL_PID STUB_SIGNAL_ON_ADD STUB_RELOAD_RC
 }
 ORIG_PATH="$PATH"
 
@@ -285,9 +364,40 @@ make_conf() {
         echo "Le_Webroot='$webroot'"
         [ -n "$port" ] && echo "Le_TLSPort='$port'"
         echo "Le_RealKeyPath='$APP_DIR/ssl/private.key'"
+        echo "Le_CertCreateTime='1700000000'"
         [ -n "$next" ] && echo "Le_NextRenewTime='$next'"
         echo "Le_API='https://acme-v02.api.letsencrypt.org/directory'"
     } > "$ACME_HOME/$dir/$d.conf"
+}
+
+# Certificate files next to a conf: acme-dir fixture
+put_cert() {
+    cp "$FIXTURES/$2.key" "$ACME_HOME/$1/example.com.key"
+    cp "$FIXTURES/$2.crt" "$ACME_HOME/$1/example.com.cer"
+    cp "$FIXTURES/$2.crt" "$ACME_HOME/$1/fullchain.cer"
+    cp "$FIXTURES/ca/ca.crt" "$ACME_HOME/$1/ca.cer"
+}
+install_pair() {   # fixture -> ssl/
+    cp "$FIXTURES/$1.key" "$APP_DIR/ssl/private.key"
+    cp "$FIXTURES/$1.crt" "$APP_DIR/ssl/fullchain.crt"
+}
+installed_is() {   # fixture
+    cmp -s "$FIXTURES/$1.key" "$APP_DIR/ssl/private.key" && cmp -s "$FIXTURES/$1.crt" "$APP_DIR/ssl/fullchain.crt"
+}
+assert_installed() {
+    if installed_is "$1"; then pass; else fail "ssl/ does not hold the '$1' pair" "$(ls -l "$APP_DIR/ssl")"; fi
+}
+# A conf without the lines only a successful issue writes
+make_failed_conf() {   # dir
+    make_conf example.com "$1" "no,alpn" 8443
+    grep -vE '^(Le_RealKeyPath|Le_CertCreateTime)=' "$ACME_HOME/$1/example.com.conf" > "$SANDBOX/c"
+    mv "$SANDBOX/c" "$ACME_HOME/$1/example.com.conf"
+    cp "$FIXTURES/le-old.key" "$ACME_HOME/$1/example.com.key"
+}
+nginx_install() {   # an existing, running Nginx install
+    export STUB_LISTEN="80:nginx" STUB_NGINX_RUNNING=1 STUB_WEBROOT_OK=1
+    printf 'SELF_STEAL_DOMAIN=example.com\n# SSL: ACME\n' > "$APP_DIR/.env"
+    echo "services: {}" > "$APP_DIR/docker-compose.yml"
 }
 
 echo "== $SUITE_NAME =="
@@ -474,6 +584,8 @@ assert_eq "$(nat_rules)" ""
 
 setup
 export STUB_LISTEN="" STUB_HTTP_RC=2
+make_conf example.com example.com_ecc "no"
+put_cert example.com_ecc le
 run_issue
 it "a valid, not yet due certificate (acme.sh rc 2) is installed instead of failing"
 assert_rc "$ISSUE_RC" 0
@@ -565,8 +677,8 @@ it "wrapper: the redirect was in place for the ALPN renewal"
 assert_contains "$(grep -- '--renew' "$SANDBOX/acme.log")" "--to-ports 8443|"
 it "wrapper: the redirect is removed although acme.sh failed"
 assert_eq "$(nat_rules)" ""
-it "wrapper: plain --cron still runs for the other certificates"
-assert_contains "$(cat "$SANDBOX/acme.log")" "--cron --home $ACME_HOME"
+it "wrapper: the failed ALPN certificate is not retried without a redirect"
+assert_eq "$(grep -c -- '--cron\|--renew' "$SANDBOX/acme.log")" "1"
 
 setup
 make_conf a.example a.example alpn 8443 $((now - 100))
@@ -583,12 +695,10 @@ it "wrapper: b with only its port"
 case "$renew_b" in *"--to-ports 9443|"*) case "$renew_b" in *"8443"*) fail "both redirects at once: $renew_b" ;; *) pass ;; esac ;; *) fail "no 9443 redirect: $renew_b" ;; esac
 it "wrapper: the ECC certificate is renewed with --ecc"
 assert_contains "$renew_b" "--ecc"
-it "wrapper: webroot domains are left to --cron (no redirect, no --renew)"
-assert_not_contains "$(cat "$SANDBOX/acme.log")" "--renew -d web.example"
+it "wrapper: the webroot domain is still renewed, without any redirect"
+assert_contains "$(grep -- '--renew -d web.example' "$SANDBOX/acme.log")" "NAT4:  ||"
 it "wrapper: an ALPN domain that is not due is not touched"
 assert_not_contains "$(cat "$SANDBOX/acme.log")" "later.example"
-it "wrapper: --cron runs without any redirect in place"
-assert_contains "$(grep -- '--cron' "$SANDBOX/acme.log")" "NAT4:  ||"
 it "wrapper: success overall"
 assert_rc "$w_rc" 0
 it "wrapper: no rule left behind"
@@ -601,6 +711,23 @@ write_acme_renew_wrapper "$SANDBOX/acme-renew.sh"
 bash "$SANDBOX/acme-renew.sh"; w_rc=$?
 it "wrapper: acme.sh rc 2 (RENEW_SKIP, not due) counts as success"
 assert_rc "$w_rc" 0
+
+setup
+make_conf web.example web.example "$HTML_DIR"
+write_acme_renew_wrapper "$SANDBOX/acme-renew.sh"
+bash "$SANDBOX/acme-renew.sh"
+it "wrapper: without ALPN certificates a plain --cron does everything"
+assert_contains "$(cat "$SANDBOX/acme.log")" "ARGS: --cron --home $ACME_HOME"
+
+setup
+make_conf example.com example.com alpn 8443
+make_failed_conf example.com
+sed "s/^Le_Webroot=.*/Le_Webroot='alpn'/" "$ACME_HOME/example.com/example.com.conf" > "$SANDBOX/c"
+mv "$SANDBOX/c" "$ACME_HOME/example.com/example.com.conf"
+write_acme_renew_wrapper "$SANDBOX/acme-renew.sh"
+bash "$SANDBOX/acme-renew.sh"
+it "wrapper: a certificate that was never issued is not 'renewed'"
+assert_not_contains "$(cat "$SANDBOX/acme.log")" "--renew"
 
 setup
 make_conf alpn.example alpn.example alpn 8443 $((now - 100))
@@ -686,6 +813,8 @@ assert_eq "$(cat "$SANDBOX/crontab")" "$(grep -vF "$APP_DIR/acme-renew.sh" "$SAN
 
 setup
 make_conf example.com example.com_ecc "no,alpn" 8443
+put_cert example.com_ecc le
+install_pair le
 conf="$ACME_HOME/example.com_ecc/example.com.conf"
 export STUB_LISTEN="80:nginx" STUB_NGINX_RUNNING=1 STUB_WEBROOT_OK=1
 printf 'SELF_STEAL_DOMAIN=example.com\n# SSL: ACME (Let'"'"'s Encrypt)\n' > "$APP_DIR/.env"
@@ -698,10 +827,9 @@ assert_not_contains "$(cat "$conf")" "Le_TLSPort"
 it "migration: other settings are kept"
 assert_contains "$(cat "$conf")" "Le_API='https://acme-v02.api.letsencrypt.org/directory'"
 it "migration: the Nginx reload hook is registered"
-assert_contains "$(cat "$SANDBOX/acme.log")" "--install-cert -d example.com --key-file $APP_DIR/ssl/private.key --fullchain-file $APP_DIR/ssl/fullchain.crt --reloadcmd docker exec nginx-selfsteal nginx -s reload"
+assert_contains "$(cat "$SANDBOX/acme.log")" "--install-cert -d example.com --ecc --key-file $APP_DIR/ssl/private.key --fullchain-file $APP_DIR/ssl/fullchain.crt --reloadcmd docker exec nginx-selfsteal nginx -s reload"
 it "migration: the wrapper and its cron line are installed"
 assert_contains "$(cat "$SANDBOX/crontab")" "$APP_DIR/acme-renew.sh"
-echo "Le_ReloadCmd='__ACME_BASE64__START_ZG9ja2Vy__ACME_BASE64__END_'" >> "$conf"
 : > "$SANDBOX/acme.log"
 mig_out=$(acme_migrate_nginx_install true 2>&1)
 it "migration: a second run is quiet"
@@ -711,6 +839,8 @@ assert_eq "$(wc -l < "$SANDBOX/acme.log" | tr -d ' ')" "0"
 
 setup
 make_conf example.com example.com "no,alpn" 8443
+put_cert example.com le
+install_pair le
 conf="$ACME_HOME/example.com/example.com.conf"
 export STUB_LISTEN="80:nginx" STUB_NGINX_RUNNING=1 STUB_WEBROOT_OK=0
 fin_out=$(acme_finalize_nginx example.com false 2>&1)
@@ -721,6 +851,8 @@ assert_contains "$fin_out" "keep using standalone"
 
 setup
 make_conf example.com example.com "no,alpn" 8443
+put_cert example.com le
+install_pair le
 conf="$ACME_HOME/example.com/example.com.conf"
 export STUB_LISTEN="80:nginx" STUB_NGINX_RUNNING=1 STUB_WEBROOT_OK=1
 printf 'SELF_STEAL_DOMAIN=example.com\n# SSL: Manual (wildcard certificate)\n' > "$APP_DIR/.env"
@@ -731,6 +863,8 @@ assert_contains "$(cat "$conf")" "Le_Webroot='no,alpn'"
 
 setup
 make_conf example.com example.com "no,alpn" 8443
+put_cert example.com le
+install_pair le
 conf="$ACME_HOME/example.com/example.com.conf"
 WEB_SERVER=caddy
 export STUB_NGINX_RUNNING=1 STUB_WEBROOT_OK=1
@@ -740,5 +874,179 @@ acme_migrate_nginx_install true > /dev/null 2>&1
 it "migration: Caddy installs are not touched"
 assert_contains "$(cat "$conf")" "Le_Webroot='no,alpn'"
 WEB_SERVER=nginx
+
+# --- never break the installed pair ------------------------------------------------
+
+setup
+nginx_install
+make_failed_conf example.com
+install_pair self
+acme_migrate_nginx_install true > /dev/null 2>&1
+it "failed issuance + self-signed: ssl/ is byte-identical after the migration"
+assert_installed self
+it "failed issuance + self-signed: acme.sh is not called at all"
+assert_eq "$(cat "$SANDBOX/acme.log")" ""
+
+setup
+nginx_install
+make_failed_conf example.com
+make_conf example.com example.com_ecc "no,alpn" 8443
+put_cert example.com_ecc le
+install_pair le
+acme_migrate_nginx_install true > /dev/null 2>&1
+it "stale RSA directory beside a valid ECC one: the ECC pair stays installed"
+assert_installed le
+it "stale RSA directory: --ecc is passed"
+assert_contains "$(cat "$SANDBOX/acme.log")" "--install-cert -d example.com --ecc"
+it "stale RSA directory: the ECC conf is the one migrated"
+assert_contains "$(cat "$ACME_HOME/example.com_ecc/example.com.conf")" "Le_Webroot='$HTML_DIR'"
+it "stale RSA directory: a second run is a no-op"
+: > "$SANDBOX/acme.log"
+out=$(acme_migrate_nginx_install true 2>&1)
+assert_eq "$out$(cat "$SANDBOX/acme.log")" ""
+
+setup
+nginx_install
+make_conf example.com example.com "no" "" ; put_cert example.com le
+install_pair self
+acme_migrate_nginx_install true > /dev/null 2>&1
+it "valid acme.sh certificate + self-signed: no silent swap on menu start"
+assert_installed self
+acme_finalize_nginx example.com true 1 true > /dev/null 2>&1
+it "valid acme.sh certificate + self-signed: installed on explicit renew-ssl"
+assert_installed le
+
+setup
+nginx_install
+make_conf example.com example.com "no" "" ; put_cert example.com le-old
+install_pair le
+acme_finalize_nginx example.com true 1 true > /dev/null 2>&1
+it "an installed certificate newer than acme.sh's is never replaced"
+assert_installed le
+
+setup
+nginx_install
+make_conf example.com example.com "no,alpn" 8443 ; put_cert example.com le-expired
+install_pair le-expired
+acme_migrate_nginx_install true > /dev/null 2>&1
+it "expired certificate: its renewals are repaired (webroot)"
+assert_contains "$(cat "$ACME_HOME/example.com/example.com.conf")" "Le_Webroot='$HTML_DIR'"
+it "expired certificate: nothing is installed from it"
+assert_not_contains "$(cat "$SANDBOX/acme.log")" "--install-cert"
+
+setup
+nginx_install
+make_conf example.com example.com "$HTML_DIR" ; put_cert example.com le
+install_pair le-old
+export STUB_RELOAD_RC=1
+fin_out=$(acme_finalize_nginx example.com false 2>&1); f_rc=$?
+it "--install-cert failing after writing files: the old pair is back"
+assert_installed le-old
+it "--install-cert failing is reported"
+assert_rc "$f_rc" 1
+it "no backup directory is left in ssl/"
+assert_eq "$(ls -A "$APP_DIR/ssl" | tr '\n' ' ')" "fullchain.crt private.key "
+
+setup
+install_pair le-old
+mkdir -p "$ACME_HOME/example.com"
+make_failed_conf example.com
+acme_run_guarded install "$APP_DIR/ssl" --install-cert -d example.com \
+    --key-file "$APP_DIR/ssl/private.key" --fullchain-file "$APP_DIR/ssl/fullchain.crt" > /dev/null 2>&1; g_rc=$?
+it "acme.sh dying between key and fullchain: the pair is restored"
+assert_installed le-old
+it "and the call fails"
+[ "$g_rc" -ne 0 ] && pass || fail "expected a failure"
+
+setup
+make_failed_conf example.com
+make_conf example.com example.com_ecc "no" ; put_cert example.com_ecc le
+export STUB_LISTEN="" STUB_HTTP_RC=2
+run_issue
+it "rc 2 with a stale RSA directory installs the ECC certificate"
+assert_installed le
+
+setup
+make_failed_conf example.com
+install_pair self
+export STUB_LISTEN="" STUB_HTTP_RC=2
+run_issue
+it "rc 2 without usable certificate files keeps the installed pair"
+assert_installed self
+it "rc 2 without usable certificate files is a failure"
+assert_rc "$ISSUE_RC" 1
+
+# --- commented crontab lines ----------------------------------------------------------
+
+setup
+printf '%s\n' "# 0 0 * * * $APP_DIR/acme-renew.sh" \
+    "15 3 * * * $APP_DIR/acme-renew.sh" \
+    "  # 1 1 * * * \"$ACME_HOME\"/acme.sh --cron --home \"$ACME_HOME\"" \
+    "21 0 * * * \"$ACME_HOME\"/acme.sh --cron --home \"$ACME_HOME\" > /dev/null" > "$SANDBOX/crontab"
+setup_ssl_auto_renewal true > /dev/null 2>&1
+it "crontab: a commented wrapper line does not replace the active one"
+assert_eq "$(grep -v '^ *#' "$SANDBOX/crontab")" "15 3 * * * $APP_DIR/acme-renew.sh"
+it "crontab: comments are kept as they are"
+assert_eq "$(grep -c '^ *#' "$SANDBOX/crontab")" "2"
+
+# --- redirects left by selfsteal <= 2.12.0 -----------------------------------------------
+
+old_redirect() {   # the exact commands of 2.12.0
+    iptables -t nat -I PREROUTING 1 -p tcp --dport 443 -j REDIRECT --to-port "$1"
+    iptables -t nat -I OUTPUT 1 -p tcp --dport 443 -o lo -j REDIRECT --to-port "$1"
+}
+setup
+nginx_install
+make_conf example.com example.com "no,alpn" 7443
+old_redirect 8443; old_redirect 8443; old_redirect 7443
+iptables -t nat -I PREROUTING 1 -p tcp --dport 443 -j REDIRECT --to-ports 5555
+out=$(acme_migrate_nginx_install true 2>&1)
+it "old redirects: all copies in both chains are removed, foreign ones kept"
+assert_eq "$(nat_rules)" "-A PREROUTING -p tcp --dport 443 -j REDIRECT --to-ports 5555"
+it "old redirects: the user is told"
+assert_contains "$out" "Removed 6 leftover 443 redirect"
+
+setup
+nginx_install
+old_redirect 8443
+export STUB_LISTEN="80:nginx 8443:haproxy"
+acme_migrate_nginx_install true > /dev/null 2>&1
+it "old redirects: kept while something listens on the target port"
+assert_eq "$(nat_rules | wc -l | tr -d ' ')" "2"
+
+setup
+nginx_install
+old_redirect 8443
+export STUB_FLOCK_RC=1
+acme_migrate_nginx_install true > /dev/null 2>&1
+it "old redirects: not touched while a renewal holds the lock"
+assert_eq "$(nat_rules | wc -l | tr -d ' ')" "2"
+
+# --- signal right after the rule, CA API failures ------------------------------------------
+
+setup
+export STUB_LISTEN="80:apache2"
+(
+    export STUB_SIGNAL_ON_ADD=$BASHPID
+    issue_ssl_certificate example.com "$APP_DIR/ssl" true > /dev/null 2>&1
+)
+it "SIGTERM right after the redirect is added still removes it"
+assert_eq "$(nat_rules)" ""
+
+setup
+export STUB_LISTEN="" STUB_HTTP_RC=1 STUB_HTTP_OUT="Please refer to https://curl.haxx.se/libcurl/c/libcurl-errors.html for error code: 28
+Operation timed out
+Cannot init API for https://acme-v02.api.letsencrypt.org/directory"
+run_issue
+it "Let's Encrypt API unreachable: no TLS-ALPN attempt"
+assert_eq "$(issue_calls)" "1"
+it "Let's Encrypt API unreachable: no redirect"
+assert_not_contains "$(cat "$SANDBOX/ipt.log")" "-I PREROUTING"
+it "Let's Encrypt API unreachable: named as an outbound problem"
+assert_contains "$ISSUE_OUT" "could not reach the Let's Encrypt API"
+it "classifier: a refused connection to the API is not a challenge problem"
+assert_eq "$(acme_classify_error "curl: (7) Failed to connect to acme-v02.api.letsencrypt.org port 443: Connection refused")" "network"
+it "classifier: a challenge the CA saw refused still is"
+assert_eq "$(acme_classify_error "Verify error:203.0.113.10: Fetching http://example.com/: Connection refused")" "reachability"
 
 finish_suite
